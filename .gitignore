@@ -1,0 +1,11 @@
+build/bin
+node_modules
+frontend/dist
+dist/
+data/
+*.log
+*.zip
+*.exe
+internal/core/assets/
+icon-concepts/
+AGY-REPORT.md
