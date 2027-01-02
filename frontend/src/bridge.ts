@@ -16,6 +16,8 @@ interface WailsAppBindings {
   DismissNotice(): Promise<DashboardState>;
   ApplySuggestedPort(role: string, newPort: number): Promise<DashboardState>;
   SetRoutingEnabled(enabled: boolean): Promise<DashboardState>;
+  SetAutoSwitchOnFail?(enabled: boolean): Promise<DashboardState>;
+  UpdateSubRuleAction?(appId: string, subRuleId: string, action: string): Promise<DashboardState>;
   SetAutoStart(enabled: boolean): Promise<DashboardState>;
   UpdateSettings(patch: SettingsPatch): Promise<DashboardState>;
   RepairSystemProxy(): Promise<DashboardState>;
@@ -74,12 +76,13 @@ function makeSvgDataUrl(bg: string, label: string): string {
 
 // Standalone Vite browser preview mock state (only used when outside Wails exe)
 let mockState: DashboardState = {
-  version: '0.2.0',
+  version: '0.3.0',
   portable: true,
+  micaSupported: true,
   dataDir: 'C:\\FlowGate\\data',
   logDir: 'C:\\FlowGate\\data\\logs',
   config: {
-    schemaVersion: 2,
+    schemaVersion: 3,
     theme: 'system',
     enabled: true,
     listenPort: 17897,
@@ -162,9 +165,22 @@ let mockState: DashboardState = {
         fallbackAction: 'direct',
         subRules: [
           { id: 'chrome-google', name: 'Google 与 YouTube', domains: ['google.com', 'google.com.hk', 'google.cn', 'googleapis.com', 'gstatic.com', 'googleusercontent.com', 'gvt1.com', 'gvt2.com', 'ggpht.com', 'google.dev', 'youtube.com', 'youtu.be', 'googlevideo.com', 'ytimg.com'], action: 'proxy' },
-          { id: 'chrome-dev', name: 'GitHub 与开发资源', domains: ['github.com', 'githubusercontent.com', 'stackoverflow.com', 'npmjs.org'], action: 'proxy' },
-          { id: 'chrome-ai', name: 'AI 网站', domains: ['openai.com', 'chatgpt.com', 'anthropic.com', 'claude.ai'], action: 'proxy' },
+          { id: 'chrome-dev', name: 'GitHub 与开发资源', domains: ['github.com', 'githubusercontent.com', 'githubassets.com', 'github.io', 'githubcopilot.com', 'scriptcat.org', 'stackoverflow.com', 'npmjs.org', 'docker.com'], action: 'proxy' },
+          { id: 'chrome-ai', name: 'AI 网站', domains: ['openai.com', 'chatgpt.com', 'oaistatic.com', 'anthropic.com', 'claude.ai', 'huggingface.co', 'copilot.microsoft.com', 'login.microsoftonline.com'], action: 'proxy' },
         ],
+      },
+      {
+        id: 'muse',
+        name: 'Muse',
+        subtitle: '整个应用走代理（全局直连豁免名单除外）',
+        executables: ['Muse.Root.exe', 'Muse.ChromeHost.exe'],
+        iconDataUrl: makeSvgDataUrl('#0866FF', 'M'),
+        accent: '#0866FF',
+        enabled: true,
+        pinned: false,
+        mode: 'all',
+        fallbackAction: 'proxy',
+        subRules: [],
       },
     ],
   },
@@ -202,6 +218,7 @@ let mockState: DashboardState = {
   sysProxyActive: true,
   sysProxyOverridden: false,
   sysProxyCurrent: '127.0.0.1:17897',
+  routingEnabledSince: Date.now() - 180000,
   divert: {
     elevated: false,
     dllFound: false,
@@ -219,6 +236,17 @@ let mockState: DashboardState = {
     totalDown: 184910400,
     speedUp: 14200,
     speedDown: 362000,
+    sessionStartedAt: Date.now() - 180000,
+    appHits: {
+      antigravity: { hitCount: 14, lastHitAt: Date.now() - 2000 },
+      chrome: { hitCount: 45, lastHitAt: Date.now() - 800 },
+      codex: { hitCount: 6, lastHitAt: Date.now() - 15000 },
+    },
+    procHits: {
+      'language_server_windows_x64.exe': { hitCount: 14, lastHitAt: Date.now() - 2000 },
+      'chrome.exe': { hitCount: 45, lastHitAt: Date.now() - 800 },
+      'codex.exe': { hitCount: 6, lastHitAt: Date.now() - 15000 },
+    },
     groups: [
       {
         key: 'agy-1',
@@ -424,13 +452,44 @@ export function normalizeDomainToken(raw: string): { domain: string; valid: bool
     return { domain: s, valid: true };
   }
 
+  if (/[\s@*$!%^&()=+[\]{}\\|;:'",<>?]/.test(s)) {
+    return { domain: '', valid: false };
+  }
+
+  // Convert Chinese/IDN domains to canonical ASCII Punycode per-label (preserving underscores in labels)
+  if (/[^\x00-\x7f]/.test(s)) {
+    const normalizedDots = s.replace(/[。．｡]/g, '.');
+    const parts = normalizedDots.split('.');
+    const convertedParts: string[] = [];
+    for (const part of parts) {
+      if (!part) {
+        convertedParts.push('');
+        continue;
+      }
+      if (!/[^\x00-\x7f]/.test(part)) {
+        convertedParts.push(part.toLowerCase());
+        continue;
+      }
+      try {
+        const converted = new URL(`http://${part}.invalid`).hostname
+          .toLowerCase()
+          .replace(/\.invalid$/, '');
+        if (!converted) return { domain: '', valid: false };
+        convertedParts.push(converted);
+      } catch {
+        return { domain: '', valid: false };
+      }
+    }
+    s = convertedParts.join('.').replace(/\.$/, '');
+  }
+
   if (s.length > 253 || /[\s@*$!%^&()=+[\]{}\\|;:'",<>?]/.test(s)) {
     return { domain: '', valid: false };
   }
   const labels = s.split('.');
   if (labels.length < 2) return { domain: '', valid: false };
   for (const lbl of labels) {
-    if (!lbl || lbl.length > 63 || lbl.startsWith('-') || lbl.endsWith('-')) {
+    if (!lbl || lbl.length > 63 || lbl.startsWith('-') || lbl.endsWith('-') || !/^[a-z0-9_-]+$/.test(lbl)) {
       return { domain: '', valid: false };
     }
   }
@@ -567,6 +626,10 @@ export function applyThemeToDOM(theme: ThemeMode) {
   }
 }
 
+export function applyBackdropToDOM(micaSupported: boolean) {
+  document.documentElement.setAttribute('data-backdrop', micaSupported ? 'mica' : 'opaque');
+}
+
 export const bridge = {
   async getState(): Promise<DashboardState> {
     const b = getBackend();
@@ -618,6 +681,42 @@ export const bridge = {
     const b = getBackend();
     if (b) return b.SetRoutingEnabled(enabled);
     mockState.config.enabled = enabled;
+    mockState.routingEnabledSince = enabled ? Date.now() : 0;
+    return structuredClone(mockState);
+  },
+
+  async setAutoSwitchOnFail(enabled: boolean): Promise<DashboardState> {
+    const b = getBackend();
+    if (b?.SetAutoSwitchOnFail) return b.SetAutoSwitchOnFail(enabled);
+    if (b) {
+      return b.UpdateSettings({
+        theme: mockState.config.theme,
+        listenPort: mockState.config.listenPort,
+        upstreamMode: mockState.config.upstreamMode,
+        builtinMixedPort: mockState.config.builtinMixedPort,
+        upstreamAddr: mockState.config.upstreamAddr,
+        interceptMode: mockState.config.interceptMode,
+        blockQuic: mockState.config.blockQuic,
+        followProcessTree: mockState.config.followProcessTree,
+        autoStart: mockState.config.autoStart,
+        syncUserProxyEnv: mockState.config.syncUserProxyEnv,
+        bypassLan: mockState.config.bypassLan,
+        subRefreshHours: mockState.config.subRefreshHours,
+        autoSwitchOnFail: enabled,
+        connLogMode: mockState.config.connLogMode,
+        directDomains: mockState.config.directDomains,
+      });
+    }
+    mockState.config.autoSwitchOnFail = enabled;
+    return structuredClone(mockState);
+  },
+
+  async updateSubRuleAction(appId: string, subRuleId: string, action: RouteAction): Promise<DashboardState> {
+    const b = getBackend();
+    if (b?.UpdateSubRuleAction) return b.UpdateSubRuleAction(appId, subRuleId, action);
+    const app = mockState.config.apps.find((a) => a.id === appId);
+    const sr = app?.subRules.find((r) => r.id === subRuleId);
+    if (sr) sr.action = action;
     return structuredClone(mockState);
   },
 

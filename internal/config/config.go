@@ -2,6 +2,7 @@ package config
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,7 +14,7 @@ import (
 	"time"
 )
 
-const CurrentSchemaVersion = 2
+const CurrentSchemaVersion = 3
 
 // Action constants for routing decisions.
 const (
@@ -138,9 +139,9 @@ func (c Config) EffectiveUpstreamAddr() string {
 }
 
 // AutoSwitchEnabled reports whether node-failure automatic failover is enabled.
-// Fresh installs default to true (via DefaultConfig); existing configs missing this field default to false.
+// Fresh installs and upgraded configs without an explicit false default to true.
 func (c Config) AutoSwitchEnabled() bool {
-	return c.AutoSwitchOnFail != nil && *c.AutoSwitchOnFail
+	return c.AutoSwitchOnFail == nil || *c.AutoSwitchOnFail
 }
 
 // BoolPtr allocates a bool pointer for optional-default config fields.
@@ -155,14 +156,20 @@ func (c Config) SanitizedForFrontend() Config {
 	return out
 }
 
-// Store provides thread-safe access and atomic persistence for Config.
+// Store provides thread-safe access, external-edit detection, and atomic persistence for Config.
 type Store struct {
-	mu          sync.RWMutex
-	dataDir     string
-	portable    bool
-	path        string
-	loadWarning string
-	cfg         Config
+	mu               sync.RWMutex
+	dataDir          string
+	portable         bool
+	path             string
+	loadWarning      string
+	migrationNotice  string
+	cfg              Config
+	lastDiskHash     [32]byte
+	lastDiskMod      time.Time
+	lastDiskSize     int64
+	hasDiskSnap      bool
+	externalReloadFn func(reason string, cfg Config)
 }
 
 // ResolveDataDir determines whether FlowGate is running in Portable mode (portable.flag or ./data/ next to exe)
@@ -419,6 +426,8 @@ func DefaultPresets() []AppRule {
 						"githubusercontent.com",
 						"githubassets.com",
 						"github.io",
+						"githubcopilot.com",
+						"scriptcat.org",
 						"stackoverflow.com",
 						"npmjs.org",
 						"docker.com",
@@ -435,6 +444,8 @@ func DefaultPresets() []AppRule {
 						"anthropic.com",
 						"claude.ai",
 						"huggingface.co",
+						"copilot.microsoft.com",
+						"login.microsoftonline.com",
 					},
 					Action: ActionProxy,
 				},
@@ -514,28 +525,88 @@ func LoadOrInit(customPath string, detectedExternal string) (*Store, error) {
 		return s, nil
 	}
 
-	migrated := migrateLoadedConfig(&loaded, detectedExternal)
+	migrated, migNotice := migrateLoadedConfig(&loaded, detectedExternal)
 	s.cfg = loaded
+	s.migrationNotice = migNotice
+	s.recordDiskSnapLocked(raw)
 	if migrated {
 		_ = s.saveLocked()
 	}
 	return s, nil
 }
 
-// migrateLoadedConfig upgrades older config schemas while preserving user's existing app rules (including Chrome).
-func migrateLoadedConfig(c *Config, detectedExternal string) bool {
+// migrateLoadedConfig upgrades older config schemas (<3) to schema v3 once:
+//   - P0-1: Legacy v1/v2 configs wrote explicit "autoSwitchOnFail": false via old normalizeConfig;
+//     both nil and false on schema < 3 are upgraded to true once with a visible user notice.
+//     From schema >= 3 onward, explicit false is strictly respected.
+//   - P1-2: Backfills newly added Copilot/ScriptCat/Microsoft login domains into existing Chrome
+//     preset sub-rules (chrome-dev / chrome-ai) once without overwriting user rules or actions.
+func migrateLoadedConfig(c *Config, detectedExternal string) (bool, string) {
 	migrated := false
+	var notices []string
 	if c.SchemaVersion < CurrentSchemaVersion {
 		// Schema v1 had no SubRefreshHours field; default to 24h on migration from v1
 		if c.SchemaVersion == 0 && c.SubRefreshHours == 0 {
 			c.SubRefreshHours = 24
 		}
-		// Note: Intentionally preserve existing c.Apps (including existing Chrome mode/rules) untouched!
+		if c.AutoSwitchOnFail == nil || !*c.AutoSwitchOnFail {
+			c.AutoSwitchOnFail = BoolPtr(true)
+			notices = append(notices, "已为你开启节点故障自动切换（可在 设置 → 故障自愈 中关闭）")
+		}
+		if added := backfillLegacyChromeDomains(c); len(added) > 0 {
+			notices = append(notices, fmt.Sprintf("已为 Chrome 预设子规则补齐域名：%s", strings.Join(added, "、")))
+		}
 		c.SchemaVersion = CurrentSchemaVersion
 		migrated = true
 	}
 	normalizeConfig(c, detectedExternal)
-	return migrated
+	return migrated, strings.Join(notices, "；")
+}
+
+func backfillLegacyChromeDomains(c *Config) []string {
+	var chrome *AppRule
+	for i := range c.Apps {
+		if c.Apps[i].ID == "chrome" {
+			chrome = &c.Apps[i]
+			break
+		}
+	}
+	if chrome == nil || len(chrome.SubRules) == 0 {
+		return nil
+	}
+
+	existing := make(map[string]struct{}, 64)
+	for _, sr := range chrome.SubRules {
+		for _, d := range sr.Domains {
+			low := strings.ToLower(strings.TrimSpace(d))
+			if low != "" {
+				existing[low] = struct{}{}
+			}
+		}
+	}
+
+	backfillBySubRule := map[string][]string{
+		"chrome-dev": {"githubcopilot.com", "scriptcat.org"},
+		"chrome-ai":  {"copilot.microsoft.com", "login.microsoftonline.com"},
+	}
+
+	var added []string
+	for i := range chrome.SubRules {
+		targets, ok := backfillBySubRule[chrome.SubRules[i].ID]
+		if !ok {
+			continue
+		}
+		for _, dom := range targets {
+			low := strings.ToLower(dom)
+			if _, exists := existing[low]; exists {
+				continue
+			}
+			chrome.SubRules[i].Domains = append(chrome.SubRules[i].Domains, dom)
+			existing[low] = struct{}{}
+			added = append(added, dom)
+		}
+	}
+	return added
 }
 
 func normalizeConfig(c *Config, detectedExternal string) {
@@ -565,10 +636,9 @@ func normalizeConfig(c *Config, detectedExternal string) {
 	if strings.TrimSpace(c.SelectedNode) == "" {
 		c.SelectedNode = "AI 地区优选"
 	}
-	// P2-9: Existing configs that predate AutoSwitchOnFail default to OFF so existing users are not passively opted-in.
-	// Fresh installs explicitly set AutoSwitchOnFail = true in DefaultConfig().
+	// Fresh installs and configs missing autoSwitchOnFail default to true; explicit false is preserved.
 	if c.AutoSwitchOnFail == nil {
-		c.AutoSwitchOnFail = BoolPtr(false)
+		c.AutoSwitchOnFail = BoolPtr(true)
 	}
 	switch c.ConnLogMode {
 	case ConnLogManaged, ConnLogAll, ConnLogOff:
@@ -781,6 +851,13 @@ func (s *Store) LoadWarning() string {
 	return s.loadWarning
 }
 
+// MigrationNotice returns a one-time human-readable summary when an older config schema was migrated on startup.
+func (s *Store) MigrationNotice() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.migrationNotice
+}
+
 // SubFilePath returns the YAML storage path for a given subscription ID.
 func (s *Store) SubFilePath(subID string) string {
 	return filepath.Join(s.dataDir, "subs", subID+".yaml")
@@ -800,6 +877,37 @@ func (s *Store) LogsDir() string {
 	return p
 }
 
+// SetExternalReloadHook registers a callback invoked whenever an external edit to desktop-config.json is loaded or merged.
+func (s *Store) SetExternalReloadHook(fn func(reason string, cfg Config)) {
+	s.mu.Lock()
+	s.externalReloadFn = fn
+	s.mu.Unlock()
+}
+
+// CheckExternalReload inspects desktop-config.json for external mtime/size/hash changes and hot-reloads it if valid.
+func (s *Store) CheckExternalReload() (bool, Config, error) {
+	reloaded, _, nextCfg, err := s.CheckExternalReloadDiff()
+	return reloaded, nextCfg, err
+}
+
+// CheckExternalReloadDiff atomically detects an external edit and returns both the previous and newly loaded configs.
+func (s *Store) CheckExternalReloadDiff() (bool, Config, Config, error) {
+	s.mu.Lock()
+	prevCopy := cloneConfig(s.cfg)
+	reloaded, err := s.syncFromDiskIfChangedLocked(true)
+	nextCopy := cloneConfig(s.cfg)
+	hook := s.externalReloadFn
+	s.mu.Unlock()
+
+	if err != nil {
+		return false, prevCopy, nextCopy, err
+	}
+	if reloaded && hook != nil {
+		hook("hot_reload", nextCopy)
+	}
+	return reloaded, prevCopy, nextCopy, nil
+}
+
 // Get returns a deep copy of the current configuration.
 func (s *Store) Get() Config {
 	s.mu.RLock()
@@ -808,15 +916,77 @@ func (s *Store) Get() Config {
 }
 
 // Update mutates configuration atomically and persists it to disk.
+// Before writing back, it checks if desktop-config.json was externally modified; if so, it reloads
+// the external file first and applies fn on top so external edits are merged instead of overwritten.
 func (s *Store) Update(fn func(*Config)) (Config, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	reloaded, syncErr := s.syncFromDiskIfChangedLocked(false)
+	if syncErr != nil {
+		cfgCopy := cloneConfig(s.cfg)
+		s.mu.Unlock()
+		return cfgCopy, syncErr
+	}
+
 	next := cloneConfig(s.cfg)
 	fn(&next)
 	normalizeConfig(&next, "")
 	s.cfg = next
 	err := s.saveLocked()
-	return cloneConfig(s.cfg), err
+	cfgCopy := cloneConfig(s.cfg)
+	hook := s.externalReloadFn
+	s.mu.Unlock()
+
+	if reloaded && hook != nil {
+		hook("merge_before_write", cfgCopy)
+	}
+	return cfgCopy, err
+}
+
+func (s *Store) recordDiskSnapLocked(raw []byte) {
+	s.lastDiskHash = sha256.Sum256(raw)
+	s.hasDiskSnap = true
+	if st, err := os.Stat(s.path); err == nil {
+		s.lastDiskMod = st.ModTime()
+		s.lastDiskSize = st.Size()
+	}
+}
+
+func (s *Store) syncFromDiskIfChangedLocked(fastStatOnly bool) (bool, error) {
+	if s.path == "" {
+		return false, nil
+	}
+	st, err := os.Stat(s.path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("检查配置文件 %s 状态失败: %w", filepath.Base(s.path), err)
+	}
+	if fastStatOnly && s.hasDiskSnap && st.ModTime().Equal(s.lastDiskMod) && st.Size() == s.lastDiskSize {
+		return false, nil
+	}
+	raw, err := os.ReadFile(s.path)
+	if err != nil {
+		return false, fmt.Errorf("读取配置文件 %s 失败: %w", filepath.Base(s.path), err)
+	}
+	sum := sha256.Sum256(raw)
+	if s.hasDiskSnap && sum == s.lastDiskHash {
+		s.lastDiskMod = st.ModTime()
+		s.lastDiskSize = st.Size()
+		return false, nil
+	}
+
+	var diskCfg Config
+	if uerr := json.Unmarshal(raw, &diskCfg); uerr != nil {
+		return false, fmt.Errorf("检测到配置文件 %s 已被外部修改但 JSON 解析失败，已保留外部文件未覆盖: %w", filepath.Base(s.path), uerr)
+	}
+	_, _ = migrateLoadedConfig(&diskCfg, "")
+	s.cfg = diskCfg
+	s.lastDiskHash = sum
+	s.lastDiskMod = st.ModTime()
+	s.lastDiskSize = st.Size()
+	s.hasDiskSnap = true
+	return true, nil
 }
 
 func (s *Store) saveLocked() error {
@@ -831,7 +1001,11 @@ func (s *Store) saveLocked() error {
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	if err := os.Rename(tmp, s.path); err != nil {
+		return err
+	}
+	s.recordDiskSnapLocked(data)
+	return nil
 }
 
 func cloneConfig(c Config) Config {

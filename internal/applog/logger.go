@@ -15,12 +15,15 @@ import (
 )
 
 const (
-	DefaultMaxFileSize = 5 * 1024 * 1024 // 5 MB per log file
-	DefaultMaxFiles    = 3               // Keep active flowgate.log + up to 2 rotated backups (3 total)
-	DefaultAggWindow   = 15 * time.Second
-	DefaultAggMaxCount = 50
-	defaultInfoCap     = 512
-	defaultWarnCap     = 256
+	DefaultMaxFileSize     = 5 * 1024 * 1024 // 5 MB per log file
+	DefaultMaxFiles        = 3               // Keep active flowgate.log + up to 2 rotated backups (3 total)
+	DefaultAggWindow       = 15 * time.Second
+	DefaultAggMaxCount     = 50
+	DefaultConnAggWindow   = 30 * time.Second
+	DefaultConnAggMaxCount = 200
+	defaultConnAggMaxKeys  = 512
+	defaultInfoCap         = 512
+	defaultWarnCap         = 256
 )
 
 var (
@@ -69,6 +72,24 @@ func WithAggMaxCount(n int) Option {
 	}
 }
 
+// WithConnAggWindow sets the aggregation window for repeated connection decision logs.
+func WithConnAggWindow(d time.Duration) Option {
+	return func(l *Logger) {
+		if d > 0 {
+			l.connAggWindow = d
+		}
+	}
+}
+
+// WithConnAggMaxCount sets the repeat threshold for connection decision log aggregation.
+func WithConnAggMaxCount(n int) Option {
+	return func(l *Logger) {
+		if n > 0 {
+			l.connAggMaxCount = n
+		}
+	}
+}
+
 // WithInfoQueueCapacity sets the async INFO queue size (useful for testing drop-INFO backpressure).
 func WithInfoQueueCapacity(n int) Option {
 	return func(l *Logger) {
@@ -95,32 +116,36 @@ type aggEntry struct {
 }
 
 type logRecord struct {
-	ts       time.Time
-	level    string
-	category string
-	message  string
-	urgent   bool
+	ts        time.Time
+	level     string
+	category  string
+	message   string
+	noDrop    bool
+	syncFlush bool
 }
 
 // Logger writes structured, secret-redacted, size-rotated application logs asynchronously.
 // Under heavy load, INFO/connection records drop cleanly without blocking proxy traffic,
 // while WARN/ERROR records are prioritized and never dropped.
 type Logger struct {
-	dir            string
-	filePath       string
-	maxBytes       int64
-	maxFiles       int
-	aggWindow      time.Duration
-	aggMaxCount    int
-	infoCap        int
-	disableBgFlush bool
-	nowFn          func() time.Time
+	dir             string
+	filePath        string
+	maxBytes        int64
+	maxFiles        int
+	aggWindow       time.Duration
+	aggMaxCount     int
+	connAggWindow   time.Duration
+	connAggMaxCount int
+	infoCap         int
+	disableBgFlush  bool
+	nowFn           func() time.Time
 
 	redMu      sync.RWMutex
 	redactions []string
 
-	aggMu sync.Mutex
-	agg   map[string]*aggEntry
+	aggMu   sync.Mutex
+	agg     map[string]*aggEntry
+	connAgg map[string]*aggEntry
 
 	writeMu sync.Mutex
 	file    *os.File
@@ -142,18 +167,21 @@ func New(dir string, opts ...Option) (*Logger, error) {
 		return nil, err
 	}
 	l := &Logger{
-		dir:         dir,
-		filePath:    filepath.Join(dir, "flowgate.log"),
-		maxBytes:    DefaultMaxFileSize,
-		maxFiles:    DefaultMaxFiles,
-		aggWindow:   DefaultAggWindow,
-		aggMaxCount: DefaultAggMaxCount,
-		infoCap:     defaultInfoCap,
-		nowFn:       time.Now,
-		agg:         make(map[string]*aggEntry, 32),
-		flushCh:     make(chan chan struct{}, 8),
-		stopCh:      make(chan struct{}),
-		doneCh:      make(chan struct{}),
+		dir:             dir,
+		filePath:        filepath.Join(dir, "flowgate.log"),
+		maxBytes:        DefaultMaxFileSize,
+		maxFiles:        DefaultMaxFiles,
+		aggWindow:       DefaultAggWindow,
+		aggMaxCount:     DefaultAggMaxCount,
+		connAggWindow:   DefaultConnAggWindow,
+		connAggMaxCount: DefaultConnAggMaxCount,
+		infoCap:         defaultInfoCap,
+		nowFn:           time.Now,
+		agg:             make(map[string]*aggEntry, 32),
+		connAgg:         make(map[string]*aggEntry, 64),
+		flushCh:         make(chan chan struct{}, 8),
+		stopCh:          make(chan struct{}),
+		doneCh:          make(chan struct{}),
 	}
 	for _, opt := range opts {
 		opt(l)
@@ -241,11 +269,12 @@ func (l *Logger) Warn(category, format string, args ...any) {
 		return
 	}
 	l.enqueueUrgent(logRecord{
-		ts:       l.nowFn(),
-		level:    "WARN",
-		category: category,
-		message:  fmt.Sprintf(format, args...),
-		urgent:   true,
+		ts:        l.nowFn(),
+		level:     "WARN",
+		category:  category,
+		message:   fmt.Sprintf(format, args...),
+		noDrop:    true,
+		syncFlush: true,
 	})
 }
 
@@ -255,15 +284,18 @@ func (l *Logger) Error(category, format string, args ...any) {
 		return
 	}
 	l.enqueueUrgent(logRecord{
-		ts:       l.nowFn(),
-		level:    "ERROR",
-		category: category,
-		message:  fmt.Sprintf(format, args...),
-		urgent:   true,
+		ts:        l.nowFn(),
+		level:     "ERROR",
+		category:  category,
+		message:   fmt.Sprintf(format, args...),
+		noDrop:    true,
+		syncFlush: true,
 	})
 }
 
-// LogDecision records a single connection's routing outcome asynchronously off the proxy hot path.
+// LogDecision records a connection's routing outcome asynchronously off the proxy hot path,
+// aggregating high-frequency repeats keyed by (process + target + action) so noisy telemetry domains
+// cannot flood the 5MB rotation buffer.
 func (l *Logger) LogDecision(process string, pid uint32, proto, targetHost, targetPort, action, appName, reason string) {
 	if l == nil || l.closed.Load() {
 		return
@@ -278,12 +310,77 @@ func (l *Logger) LogDecision(process string, pid uint32, proto, targetHost, targ
 	}
 	msg := fmt.Sprintf("process=%s pid=%d proto=%s target=%s action=%s app=%q reason=%q",
 		procVal, pid, proto, target, action, appName, reason)
-	l.enqueueInfo(logRecord{
-		ts:       l.nowFn(),
-		level:    "INFO",
-		category: "conn",
-		message:  msg,
-	})
+	key := strings.ToLower(procVal) + "|" + strings.ToLower(target) + "|" + strings.ToLower(strings.TrimSpace(action))
+
+	now := l.nowFn()
+	var emits []logRecord
+
+	l.aggMu.Lock()
+	entry, exists := l.connAgg[key]
+	if !exists {
+		// Cap map cardinality under pathological domain bursts by flushing oldest idle/pending entry
+		if len(l.connAgg) >= defaultConnAggMaxKeys {
+			var oldestKey string
+			var oldestTime time.Time
+			for k, e := range l.connAgg {
+				if oldestKey == "" || e.lastAt.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = e.lastAt
+				}
+			}
+			if oldestKey != "" {
+				old := l.connAgg[oldestKey]
+				if old.count > 0 {
+					emits = append(emits, l.buildAggFlushLocked(old, now))
+				}
+				delete(l.connAgg, oldestKey)
+			}
+		}
+		emits = append(emits, logRecord{
+			ts:       now,
+			level:    "INFO",
+			category: "conn",
+			message:  msg,
+		})
+		l.connAgg[key] = &aggEntry{
+			level:    "INFO",
+			category: "conn",
+			message:  msg,
+			count:    0,
+			firstAt:  now,
+			lastAt:   now,
+		}
+	} else if entry.count == 0 && now.Sub(entry.lastAt) >= l.connAggWindow {
+		// Sparse hit after an idle window: emit immediately as a fresh occurrence instead of delaying until next tick.
+		entry.firstAt = now
+		entry.lastAt = now
+		entry.message = msg
+		emits = append(emits, logRecord{
+			ts:       now,
+			level:    "INFO",
+			category: "conn",
+			message:  msg,
+		})
+	} else {
+		entry.count++
+		entry.lastAt = now
+		entry.message = msg
+		if entry.count == 1 {
+			entry.firstAt = now
+		}
+		if entry.count >= l.connAggMaxCount || now.Sub(entry.firstAt) >= l.connAggWindow {
+			emits = append(emits, l.buildAggFlushLocked(entry, now))
+		}
+	}
+	l.aggMu.Unlock()
+
+	for _, rec := range emits {
+		if rec.noDrop {
+			l.enqueueUrgent(rec)
+		} else {
+			l.enqueueInfo(rec)
+		}
+	}
 }
 
 // RecordAggregated logs the first occurrence immediately and aggregates identical subsequent repeats
@@ -299,12 +396,14 @@ func (l *Logger) RecordAggregated(level, category, key, message string) {
 	l.aggMu.Lock()
 	entry, exists := l.agg[aggKey]
 	if !exists {
+		isWarnOrErr := level != "INFO"
 		emit = &logRecord{
-			ts:       now,
-			level:    level,
-			category: category,
-			message:  message,
-			urgent:   level != "INFO",
+			ts:        now,
+			level:     level,
+			category:  category,
+			message:   message,
+			noDrop:    isWarnOrErr,
+			syncFlush: isWarnOrErr,
 		}
 		l.agg[aggKey] = &aggEntry{
 			level:    level,
@@ -313,6 +412,19 @@ func (l *Logger) RecordAggregated(level, category, key, message string) {
 			count:    0,
 			firstAt:  now,
 			lastAt:   now,
+		}
+	} else if entry.count == 0 && now.Sub(entry.lastAt) >= l.aggWindow {
+		isWarnOrErr := level != "INFO"
+		entry.firstAt = now
+		entry.lastAt = now
+		entry.message = message
+		emit = &logRecord{
+			ts:        now,
+			level:     level,
+			category:  category,
+			message:   message,
+			noDrop:    isWarnOrErr,
+			syncFlush: isWarnOrErr,
 		}
 	} else {
 		entry.count++
@@ -329,7 +441,7 @@ func (l *Logger) RecordAggregated(level, category, key, message string) {
 	l.aggMu.Unlock()
 
 	if emit != nil {
-		if emit.urgent {
+		if emit.noDrop {
 			l.enqueueUrgent(*emit)
 		} else {
 			l.enqueueInfo(*emit)
@@ -417,10 +529,18 @@ func (l *Logger) emitPendingAggregated(now time.Time, force bool) {
 			delete(l.agg, k)
 		}
 	}
+	for k, entry := range l.connAgg {
+		if entry.count > 0 && (force || now.Sub(entry.firstAt) >= l.connAggWindow) {
+			records = append(records, l.buildAggFlushLocked(entry, now))
+		}
+		if entry.count == 0 && (force || now.Sub(entry.lastAt) >= 2*l.connAggWindow) {
+			delete(l.connAgg, k)
+		}
+	}
 	l.aggMu.Unlock()
 
 	for _, rec := range records {
-		if rec.urgent {
+		if rec.noDrop {
 			l.enqueueUrgent(rec)
 		} else {
 			l.enqueueInfo(rec)
@@ -432,11 +552,12 @@ func (l *Logger) buildAggFlushLocked(entry *aggEntry, now time.Time) logRecord {
 	summary := fmt.Sprintf("[重复聚合 ×%d, 最近 %s] %s",
 		entry.count, entry.lastAt.Format("15:04:05"), entry.message)
 	rec := logRecord{
-		ts:       now,
-		level:    entry.level,
-		category: entry.category,
-		message:  summary,
-		urgent:   entry.level != "INFO",
+		ts:        now,
+		level:     entry.level,
+		category:  entry.category,
+		message:   summary,
+		noDrop:    true, // Never drop aggregated summary lines so repeat counts stay accurate under INFO bursts.
+		syncFlush: entry.level != "INFO",
 	}
 	entry.count = 0
 	entry.firstAt = now
@@ -536,7 +657,7 @@ func (l *Logger) writeRecord(rec logRecord) {
 	n, err := l.bw.WriteString(line)
 	if err == nil {
 		l.curSize += int64(n)
-		if rec.urgent {
+		if rec.syncFlush {
 			_ = l.bw.Flush()
 		}
 	}

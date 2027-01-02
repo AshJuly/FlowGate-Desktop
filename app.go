@@ -40,43 +40,46 @@ type PortConflictInfo struct {
 
 // TelemetryState is the lightweight 1.5s live push payload (never includes Config, secrets, or sub URLs).
 type TelemetryState struct {
-	BuiltinCore        core.CoreState            `json:"builtinCore"`
-	NodeHealth         core.NodeHealthState      `json:"nodeHealth"`
-	ChromeQUIC         sysproxy.ChromeQUICStatus `json:"chromeQuic"`
-	CoreRunning        bool                      `json:"coreRunning"`
-	UpstreamOK         bool                      `json:"upstreamOk"`
-	UpstreamLatency    int64                     `json:"upstreamLatency"`
-	SysProxyActive     bool                      `json:"sysProxyActive"`
-	SysProxyOverridden bool                      `json:"sysProxyOverridden"`
-	SysProxyCurrent    string                    `json:"sysProxyCurrent"`
-	Divert             divert.Status             `json:"divert"`
-	Connections        tracker.Snapshot          `json:"connections"`
-	PortConflict       *PortConflictInfo         `json:"portConflict,omitempty"`
-	SystemNotice       string                    `json:"systemNotice,omitempty"`
-	LastError          string                    `json:"lastError"`
+	BuiltinCore         core.CoreState            `json:"builtinCore"`
+	NodeHealth          core.NodeHealthState      `json:"nodeHealth"`
+	ChromeQUIC          sysproxy.ChromeQUICStatus `json:"chromeQuic"`
+	CoreRunning         bool                      `json:"coreRunning"`
+	UpstreamOK          bool                      `json:"upstreamOk"`
+	UpstreamLatency     int64                     `json:"upstreamLatency"`
+	SysProxyActive      bool                      `json:"sysProxyActive"`
+	SysProxyOverridden  bool                      `json:"sysProxyOverridden"`
+	SysProxyCurrent     string                    `json:"sysProxyCurrent"`
+	RoutingEnabledSince int64                     `json:"routingEnabledSince"`
+	Divert              divert.Status             `json:"divert"`
+	Connections         tracker.Snapshot          `json:"connections"`
+	PortConflict        *PortConflictInfo         `json:"portConflict,omitempty"`
+	SystemNotice        string                    `json:"systemNotice,omitempty"`
+	LastError           string                    `json:"lastError"`
 }
 
 // DashboardState is the full state queried on initial load and after explicit configuration mutations.
 type DashboardState struct {
-	Version            string                    `json:"version"`
-	Portable           bool                      `json:"portable"`
-	DataDir            string                    `json:"dataDir"`
-	LogDir             string                    `json:"logDir"`
-	Config             config.Config             `json:"config"`
-	BuiltinCore        core.CoreState            `json:"builtinCore"`
-	NodeHealth         core.NodeHealthState      `json:"nodeHealth"`
-	ChromeQUIC         sysproxy.ChromeQUICStatus `json:"chromeQuic"`
-	CoreRunning        bool                      `json:"coreRunning"`
-	UpstreamOK         bool                      `json:"upstreamOk"`
-	UpstreamLatency    int64                     `json:"upstreamLatency"`
-	SysProxyActive     bool                      `json:"sysProxyActive"`
-	SysProxyOverridden bool                      `json:"sysProxyOverridden"`
-	SysProxyCurrent    string                    `json:"sysProxyCurrent"`
-	Divert             divert.Status             `json:"divert"`
-	Connections        tracker.Snapshot          `json:"connections"`
-	PortConflict       *PortConflictInfo         `json:"portConflict,omitempty"`
-	SystemNotice       string                    `json:"systemNotice,omitempty"`
-	LastError          string                    `json:"lastError"`
+	Version             string                    `json:"version"`
+	Portable            bool                      `json:"portable"`
+	MicaSupported       bool                      `json:"micaSupported"`
+	DataDir             string                    `json:"dataDir"`
+	LogDir              string                    `json:"logDir"`
+	Config              config.Config             `json:"config"`
+	BuiltinCore         core.CoreState            `json:"builtinCore"`
+	NodeHealth          core.NodeHealthState      `json:"nodeHealth"`
+	ChromeQUIC          sysproxy.ChromeQUICStatus `json:"chromeQuic"`
+	CoreRunning         bool                      `json:"coreRunning"`
+	UpstreamOK          bool                      `json:"upstreamOk"`
+	UpstreamLatency     int64                     `json:"upstreamLatency"`
+	SysProxyActive      bool                      `json:"sysProxyActive"`
+	SysProxyOverridden  bool                      `json:"sysProxyOverridden"`
+	SysProxyCurrent     string                    `json:"sysProxyCurrent"`
+	RoutingEnabledSince int64                     `json:"routingEnabledSince"`
+	Divert              divert.Status             `json:"divert"`
+	Connections         tracker.Snapshot          `json:"connections"`
+	PortConflict        *PortConflictInfo         `json:"portConflict,omitempty"`
+	SystemNotice        string                    `json:"systemNotice,omitempty"`
+	LastError           string                    `json:"lastError"`
 }
 
 // SaveRuleResult returns the updated state plus any non-blocking path disambiguation warnings.
@@ -129,15 +132,21 @@ type App struct {
 	divertEng    *divert.Engine
 	trayCtrl     *tray.Controller
 
-	isQuitting      atomic.Bool
-	autoSwitching   atomic.Bool
-	mu              sync.Mutex
-	lastError       string
-	systemNotice    string
-	portConflict    *PortConflictInfo
-	subRetryAfter   map[string]int64
-	subRetryBackoff time.Duration
-	stopTick        chan struct{}
+	isQuitting          atomic.Bool
+	autoSwitching       atomic.Bool
+	routingEnabledSince atomic.Int64
+	appliedListenPort   atomic.Int32
+	micaEnabled         bool
+	mu                  sync.Mutex
+	lastError           string
+	systemNotice        string
+	extConfigErr        string
+	extConfigErrCount   int
+	extConfigNotice     string
+	portConflict        *PortConflictInfo
+	subRetryAfter       map[string]int64
+	subRetryBackoff     time.Duration
+	stopTick            chan struct{}
 }
 
 // NewApp initializes FlowGate Desktop services and performs startup crash self-recovery.
@@ -193,11 +202,21 @@ func newAppWithConfigPath(customPath string) *App {
 		proxySrv:        srv,
 		sysProxy:        sysMgr,
 		divertEng:       divEng,
+		micaEnabled:     supportsMicaBackdrop(),
 		systemNotice:    store.LoadWarning(),
 		subRetryAfter:   make(map[string]int64),
 		subRetryBackoff: time.Hour,
 	}
 	app.refreshLogRedactions()
+	store.SetExternalReloadHook(func(reason string, newCfg config.Config) {
+		if reason == "merge_before_write" {
+			app.logger.Info("config", "检测到 desktop-config.json 被外部修改，写回前已先重新加载外部配置并合并写入 (autoSwitch=%v, apps=%d)",
+				newCfg.AutoSwitchEnabled(), len(newCfg.Apps))
+		} else {
+			app.logger.Info("config", "检测到 desktop-config.json 被外部修改，已热加载最新配置 (enabled=%v, autoSwitch=%v, apps=%d)",
+				newCfg.Enabled, newCfg.AutoSwitchEnabled(), len(newCfg.Apps))
+		}
+	})
 
 	srv.SetDecisionLogger(func(dec router.Decision, proto, targetHost, targetPort, actualAction string) {
 		mode := app.store.Get().ConnLogMode
@@ -228,11 +247,18 @@ func newAppWithConfigPath(customPath string) *App {
 		app.appendNotice(fallbackNotice)
 		app.logger.Warn("config", "%s", fallbackNotice)
 	}
+	if migNotice := store.MigrationNotice(); migNotice != "" {
+		app.appendNotice(migNotice)
+		app.logger.Info("config", "配置已自动升级至 Schema v%d：%s", config.CurrentSchemaVersion, migNotice)
+	}
 
 	// P0-3: Immediate crash/force-kill proxy recovery before binding UI
 	cfg := store.Get()
-	app.logger.Info("app", "启动 FlowGate Desktop v%s (portable=%v, listenPort=%d, upstreamMode=%s, autoSwitch=%v, connLogMode=%s)",
-		version.Version, store.IsPortable(), cfg.ListenPort, cfg.UpstreamMode, cfg.AutoSwitchEnabled(), cfg.ConnLogMode)
+	if cfg.Enabled {
+		app.routingEnabledSince.Store(time.Now().UnixMilli())
+	}
+	app.logger.Info("app", "启动 FlowGate Desktop v%s (portable=%v, mica=%v, listenPort=%d, upstreamMode=%s, autoSwitch=%v, connLogMode=%s)",
+		version.Version, store.IsPortable(), app.micaEnabled, cfg.ListenPort, cfg.UpstreamMode, cfg.AutoSwitchEnabled(), cfg.ConnLogMode)
 	if recNotice := sysMgr.RecoverOnStartup(cfg.Enabled, cfg.ListenPort); recNotice != "" {
 		app.appendNotice(recNotice)
 		app.logger.Warn("sysproxy", "启动崩溃自恢复: %s", recNotice)
@@ -353,7 +379,11 @@ func (a *App) shutdown(ctx context.Context) {
 	} else if restored {
 		a.logger.Info("quic", "退出时已按快照还原 Chrome QUIC 策略")
 	}
-	_ = a.sysProxy.SetUserEnv(false, a.store.Get().ListenPort)
+	cleanupPort := int(a.appliedListenPort.Load())
+	if cleanupPort <= 0 {
+		cleanupPort = a.store.Get().ListenPort
+	}
+	_ = a.sysProxy.SetUserEnv(false, cleanupPort)
 	a.divertEng.Stop()
 	a.tracker.CloseAllActive()
 	a.proxySrv.Stop()
@@ -382,19 +412,23 @@ func (a *App) applyWindowTheme(theme string) {
 	if a.ctx == nil {
 		return
 	}
+	alpha := uint8(255)
+	if a.micaEnabled {
+		alpha = 0
+	}
 	switch theme {
 	case config.ThemeDark:
 		runtime.WindowSetDarkTheme(a.ctx)
-		runtime.WindowSetBackgroundColour(a.ctx, 16, 23, 38, 255)
+		runtime.WindowSetBackgroundColour(a.ctx, 17, 22, 31, alpha)
 	case config.ThemeLight:
 		runtime.WindowSetLightTheme(a.ctx)
-		runtime.WindowSetBackgroundColour(a.ctx, 242, 245, 249, 255)
+		runtime.WindowSetBackgroundColour(a.ctx, 243, 246, 250, alpha)
 	default:
 		runtime.WindowSetSystemDefaultTheme(a.ctx)
 		if sysproxy.IsSystemDarkTheme() {
-			runtime.WindowSetBackgroundColour(a.ctx, 16, 23, 38, 255)
+			runtime.WindowSetBackgroundColour(a.ctx, 17, 22, 31, alpha)
 		} else {
-			runtime.WindowSetBackgroundColour(a.ctx, 242, 245, 249, 255)
+			runtime.WindowSetBackgroundColour(a.ctx, 243, 246, 250, alpha)
 		}
 	}
 }
@@ -672,14 +706,151 @@ func (a *App) emitFullConfigChanged() {
 	}
 }
 
+func (a *App) checkExternalConfigReload() {
+	if a.store == nil {
+		return
+	}
+	changed, prevCfg, nextCfg, err := a.store.CheckExternalReloadDiff()
+	if err != nil {
+		errText := err.Error()
+		a.mu.Lock()
+		isNewErr := a.extConfigErr != errText
+		if isNewErr {
+			a.extConfigErr = errText
+			a.extConfigErrCount = 1
+			a.extConfigNotice = "检测到 desktop-config.json 外部编辑后格式异常或无法读取，已保留原文件未覆盖；修复并保存后将自动恢复热加载。"
+		} else {
+			a.extConfigErrCount++
+		}
+		a.mu.Unlock()
+		if isNewErr {
+			a.logger.Warn("config", "检测外部配置文件变更异常（修复前相同错误不再重复记录）: %s", errText)
+			a.emitTelemetry()
+		}
+		return
+	}
+
+	// Recover cleanly once a previously broken external JSON is fixed
+	a.mu.Lock()
+	recoveredFrom := a.extConfigErr
+	suppressedCount := a.extConfigErrCount
+	if recoveredFrom != "" {
+		a.extConfigErr = ""
+		a.extConfigErrCount = 0
+		a.extConfigNotice = ""
+	}
+	a.mu.Unlock()
+	if recoveredFrom != "" {
+		a.logger.Info("config", "外部配置文件已恢复正常并重新加载（异常期间共拦截 %d 次重复告警）", suppressedCount)
+	}
+
+	if !changed {
+		if recoveredFrom != "" {
+			a.emitFullConfigChanged()
+		}
+		return
+	}
+
+	a.applyExternalConfigDelta(prevCfg, nextCfg)
+}
+
+func (a *App) applyExternalConfigDelta(prev, next config.Config) {
+	if prev.Theme != next.Theme {
+		a.applyWindowTheme(next.Theme)
+	}
+	if prev.AutoStart != next.AutoStart {
+		if exe, err := os.Executable(); err == nil {
+			_ = sysproxy.SetAutoStart(next.AutoStart, exe)
+		}
+	}
+	if prev.SyncUserProxyEnv && (!next.SyncUserProxyEnv || prev.ListenPort != next.ListenPort || !next.Enabled) {
+		_ = a.sysProxy.SetUserEnv(false, prev.ListenPort)
+	}
+	if prev.DisableChromeQUIC && !next.DisableChromeQUIC {
+		if restored, rerr := sysproxy.RestoreChromeQUICFromSnapshot(a.store.RuntimeDir()); rerr == nil && restored {
+			a.logger.Info("quic", "外部配置关闭了 Chrome QUIC 禁用项，已按快照还原策略")
+		}
+	}
+
+	coreReloadNeeded := prev.UpstreamMode != next.UpstreamMode ||
+		prev.BuiltinMixedPort != next.BuiltinMixedPort ||
+		prev.ControllerPort != next.ControllerPort ||
+		prev.ActiveSubID != next.ActiveSubID
+
+	if coreReloadNeeded {
+		if next.UpstreamMode == config.UpstreamBuiltin && next.ActiveSubID != "" {
+			if a.mihomoTailer != nil {
+				a.mihomoTailer.Reset()
+			}
+			if a.nodeHealth != nil {
+				a.nodeHealth.ResetForManualSelection("")
+			}
+			if rerr := a.coreMgr.StartOrReload(); rerr != nil {
+				a.recordPortOrRuntimeError("builtin", next.BuiltinMixedPort, rerr)
+				a.logger.Error("config", "热加载配置后内置 Mihomo 内核重载失败: %v", rerr)
+			} else {
+				a.clearPortConflict("builtin")
+			}
+		} else {
+			a.coreMgr.Stop()
+			a.clearPortConflict("builtin")
+		}
+	} else if prev.SelectedNode != next.SelectedNode && next.UpstreamMode == config.UpstreamBuiltin && a.coreMgr.GetState().Running {
+		if serr := a.coreMgr.AutoSwitchNode(next.SelectedNode); serr != nil {
+			a.logger.Warn("config", "热加载配置切换节点至 %q 失败: %v", next.SelectedNode, serr)
+		} else {
+			if a.nodeHealth != nil {
+				a.nodeHealth.ResetForManualSelection(next.SelectedNode)
+			}
+			a.tracker.CloseAllActive()
+			a.logger.Info("config", "热加载配置已将运行中节点切换至 %q", next.SelectedNode)
+		}
+	}
+
+	interceptChanged := prev.Enabled != next.Enabled ||
+		prev.ListenPort != next.ListenPort ||
+		prev.InterceptMode != next.InterceptMode ||
+		prev.BlockQUIC != next.BlockQUIC ||
+		prev.SyncUserProxyEnv != next.SyncUserProxyEnv ||
+		prev.DisableChromeQUIC != next.DisableChromeQUIC ||
+		prev.UpstreamMode != next.UpstreamMode ||
+		prev.UpstreamAddr != next.UpstreamAddr
+
+	if next.Enabled {
+		if !prev.Enabled || a.routingEnabledSince.Load() == 0 {
+			a.routingEnabledSince.Store(time.Now().UnixMilli())
+		}
+	} else {
+		a.routingEnabledSince.Store(0)
+	}
+
+	if interceptChanged {
+		if err := a.applyInterception(next); err != nil {
+			a.logger.Warn("config", "热加载配置应用到运行态时发生异常: %v", err)
+		}
+		if prev.Enabled != next.Enabled || prev.ListenPort != next.ListenPort || prev.UpstreamMode != next.UpstreamMode || coreReloadNeeded {
+			a.tracker.CloseAllActive()
+		}
+		a.proxySrv.CheckUpstreamNow()
+	}
+
+	a.refreshLogRedactions()
+	a.emitFullConfigChanged()
+}
+
 func (a *App) telemetryLoop(stopCh <-chan struct{}) {
 	ticker := time.NewTicker(1500 * time.Millisecond)
 	defer ticker.Stop()
+	ticks := 0
 	for {
 		select {
 		case <-stopCh:
 			return
 		case <-ticker.C:
+			ticks++
+			if ticks%2 == 0 {
+				a.checkExternalConfigReload()
+			}
 			a.pollMihomoHealth()
 			a.emitTelemetry()
 		}
@@ -1021,6 +1192,7 @@ func (a *App) applyInterception(cfg config.Config) error {
 		a.logger.Error("sysproxy", "写入系统代理 127.0.0.1:%d 失败: %v", cfg.ListenPort, err)
 		return err
 	}
+	a.appliedListenPort.Store(int32(cfg.ListenPort))
 	a.logger.Info("sysproxy", "已写入系统代理 127.0.0.1:%d (syncEnv=%v)", cfg.ListenPort, cfg.SyncUserProxyEnv)
 
 	_ = a.sysProxy.SetUserEnv(cfg.SyncUserProxyEnv, cfg.ListenPort)
@@ -1073,6 +1245,13 @@ func (a *App) buildTelemetry(freshCore bool) TelemetryState {
 	a.mu.Lock()
 	errMsg := a.lastError
 	notice := a.systemNotice
+	if a.extConfigNotice != "" {
+		if notice == "" {
+			notice = a.extConfigNotice
+		} else if !strings.Contains(notice, a.extConfigNotice) {
+			notice = notice + " " + a.extConfigNotice
+		}
+	}
 	var pcCopy *PortConflictInfo
 	if a.portConflict != nil {
 		tmp := *a.portConflict
@@ -1085,20 +1264,21 @@ func (a *App) buildTelemetry(freshCore bool) TelemetryState {
 	}
 
 	return TelemetryState{
-		BuiltinCore:        coreSt,
-		NodeHealth:         a.currentNodeHealth(cfg, coreSt),
-		ChromeQUIC:         sysproxy.GetChromeQUICStatus(a.store.RuntimeDir()),
-		CoreRunning:        a.proxySrv.IsRunning(),
-		UpstreamOK:         upOK,
-		UpstreamLatency:    upLat,
-		SysProxyActive:     sysActive,
-		SysProxyOverridden: sysOverridden,
-		SysProxyCurrent:    sysCur,
-		Divert:             a.divertEng.GetStatus(),
-		Connections:        a.tracker.Snapshot(),
-		PortConflict:       pcCopy,
-		SystemNotice:       notice,
-		LastError:          errMsg,
+		BuiltinCore:         coreSt,
+		NodeHealth:          a.currentNodeHealth(cfg, coreSt),
+		ChromeQUIC:          sysproxy.GetChromeQUICStatus(a.store.RuntimeDir()),
+		CoreRunning:         a.proxySrv.IsRunning(),
+		UpstreamOK:          upOK,
+		UpstreamLatency:     upLat,
+		SysProxyActive:      sysActive,
+		SysProxyOverridden:  sysOverridden,
+		SysProxyCurrent:     sysCur,
+		RoutingEnabledSince: a.routingEnabledSince.Load(),
+		Divert:              a.divertEng.GetStatus(),
+		Connections:         a.tracker.Snapshot(),
+		PortConflict:        pcCopy,
+		SystemNotice:        notice,
+		LastError:           errMsg,
 	}
 }
 
@@ -1107,25 +1287,27 @@ func (a *App) GetDashboardState() DashboardState {
 	cfg := a.store.Get().SanitizedForFrontend()
 	tel := a.buildTelemetry(true)
 	return DashboardState{
-		Version:            version.Version,
-		Portable:           a.store.IsPortable(),
-		DataDir:            a.store.DataDir(),
-		LogDir:             a.store.LogsDir(),
-		Config:             cfg,
-		BuiltinCore:        tel.BuiltinCore,
-		NodeHealth:         tel.NodeHealth,
-		ChromeQUIC:         tel.ChromeQUIC,
-		CoreRunning:        tel.CoreRunning,
-		UpstreamOK:         tel.UpstreamOK,
-		UpstreamLatency:    tel.UpstreamLatency,
-		SysProxyActive:     tel.SysProxyActive,
-		SysProxyOverridden: tel.SysProxyOverridden,
-		SysProxyCurrent:    tel.SysProxyCurrent,
-		Divert:             tel.Divert,
-		Connections:        tel.Connections,
-		PortConflict:       tel.PortConflict,
-		SystemNotice:       tel.SystemNotice,
-		LastError:          tel.LastError,
+		Version:             version.Version,
+		Portable:            a.store.IsPortable(),
+		MicaSupported:       a.micaEnabled,
+		DataDir:             a.store.DataDir(),
+		LogDir:              a.store.LogsDir(),
+		Config:              cfg,
+		BuiltinCore:         tel.BuiltinCore,
+		NodeHealth:          tel.NodeHealth,
+		ChromeQUIC:          tel.ChromeQUIC,
+		CoreRunning:         tel.CoreRunning,
+		UpstreamOK:          tel.UpstreamOK,
+		UpstreamLatency:     tel.UpstreamLatency,
+		SysProxyActive:      tel.SysProxyActive,
+		SysProxyOverridden:  tel.SysProxyOverridden,
+		SysProxyCurrent:     tel.SysProxyCurrent,
+		RoutingEnabledSince: tel.RoutingEnabledSince,
+		Divert:              tel.Divert,
+		Connections:         tel.Connections,
+		PortConflict:        tel.PortConflict,
+		SystemNotice:        tel.SystemNotice,
+		LastError:           tel.LastError,
 	}
 }
 
@@ -1645,12 +1827,60 @@ func (a *App) SetRoutingEnabled(enabled bool) (DashboardState, error) {
 	if err != nil {
 		return a.GetDashboardState(), err
 	}
+	if enabled {
+		a.routingEnabledSince.Store(time.Now().UnixMilli())
+	} else {
+		a.routingEnabledSince.Store(0)
+	}
 	a.logger.Info("routing", "分流总开关切换为: %v", enabled)
 	applyErr := a.applyInterception(next)
 	a.tracker.CloseAllActive()
 	a.proxySrv.CheckUpstreamNow()
 	a.syncTrayStatus()
 	return a.GetDashboardState(), applyErr
+}
+
+// SetAutoSwitchOnFail toggles node-failure automatic failover immediately and persists the explicit choice.
+func (a *App) SetAutoSwitchOnFail(enabled bool) (DashboardState, error) {
+	_, err := a.store.Update(func(c *config.Config) {
+		c.AutoSwitchOnFail = config.BoolPtr(enabled)
+	})
+	if err == nil {
+		a.logger.Info("node", "节点故障自动切换已设置为: %v", enabled)
+	}
+	a.syncTrayStatus()
+	return a.GetDashboardState(), err
+}
+
+// UpdateSubRuleAction updates the outbound action ("proxy" | "direct" | "block") of a single sub-rule inline.
+func (a *App) UpdateSubRuleAction(appID, subRuleID, action string) (DashboardState, error) {
+	if action != config.ActionProxy && action != config.ActionDirect && action != config.ActionBlock {
+		return a.GetDashboardState(), fmt.Errorf("无效的子规则动作: %s", action)
+	}
+	found := false
+	_, err := a.store.Update(func(c *config.Config) {
+		for i := range c.Apps {
+			if c.Apps[i].ID != appID {
+				continue
+			}
+			for j := range c.Apps[i].SubRules {
+				if c.Apps[i].SubRules[j].ID == subRuleID {
+					c.Apps[i].SubRules[j].Action = action
+					found = true
+					return
+				}
+			}
+		}
+	})
+	if err != nil {
+		return a.GetDashboardState(), err
+	}
+	if !found {
+		return a.GetDashboardState(), fmt.Errorf("未找到对应的子规则 (%s / %s)", appID, subRuleID)
+	}
+	a.tracker.CloseAllActive()
+	a.syncTrayStatus()
+	return a.GetDashboardState(), nil
 }
 
 // SetAutoStart toggles launch-on-login quickly from the header bar.

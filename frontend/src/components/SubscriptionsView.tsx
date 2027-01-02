@@ -1,17 +1,22 @@
-import React, { useMemo, useState } from 'react';
-import { bridge, formatBytes, formatExpireDate, getLatencyGrade } from '../bridge';
+import React, { useState } from 'react';
+import { bridge, formatBytes, formatExpireDate } from '../bridge';
 import type { DashboardState, SubItem } from '../types';
+import { FluentPlusIcon, FluentRefreshIcon } from './Icons';
 import { ModalDialog } from './ModalDialog';
 
 interface SubscriptionsViewProps {
   state: DashboardState;
   onStateChange: (next: DashboardState) => void;
+  onGoNodes?: () => void;
 }
 
 type ImportMode = 'url' | 'paste';
-type NodeFilter = 'all' | 'ai' | 'fast';
 
-export const SubscriptionsView: React.FC<SubscriptionsViewProps> = ({ state, onStateChange }) => {
+export const SubscriptionsView: React.FC<SubscriptionsViewProps> = ({
+  state,
+  onStateChange,
+  onGoNodes,
+}) => {
   const { config, builtinCore } = state;
 
   const [importOpen, setImportOpen] = useState(false);
@@ -22,10 +27,6 @@ export const SubscriptionsView: React.FC<SubscriptionsViewProps> = ({ state, onS
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState('');
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
-
-  const [nodeQuery, setNodeQuery] = useState('');
-  const [nodeFilter, setNodeFilter] = useState<NodeFilter>('all');
-  const [testingNode, setTestingNode] = useState<string | null>(null);
 
   async function handleImportSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -92,114 +93,50 @@ export const SubscriptionsView: React.FC<SubscriptionsViewProps> = ({ state, onS
     }
   }
 
-  async function handleSelectModeOrNode(target: string) {
-    const next = await bridge.selectProxyNode(target);
-    onStateChange(next);
-  }
-
-  async function handleTestAll() {
-    const next = await bridge.testAllProxyNodes();
-    onStateChange(next);
-  }
-
-  async function handleTestSingle(e: React.MouseEvent, name: string) {
-    e.stopPropagation();
-    setTestingNode(name);
-    try {
-      const next = await bridge.testSingleProxyNode(name);
-      onStateChange(next);
-    } finally {
-      setTestingNode(null);
-    }
-  }
-
-  const realNodes = useMemo(() => {
-    const list = builtinCore.nodes.filter((n) => !n.isBanner);
-    const q = nodeQuery.trim().toLowerCase();
-    const filtered = list.filter((n) => {
-      if (nodeFilter === 'ai' && !n.aiRegionOk) return false;
-      if (q && !n.name.toLowerCase().includes(q) && !n.type.toLowerCase().includes(q)) {
-        return false;
-      }
-      return true;
-    });
-
-    if (nodeFilter === 'fast') {
-      return [...filtered].sort((a, b) => {
-        const da = a.delay > 0 ? a.delay : 999999;
-        const db = b.delay > 0 ? b.delay : 999999;
-        return da - db;
-      });
-    }
-    return filtered;
-  }, [builtinCore.nodes, nodeQuery, nodeFilter]);
-
-  const selectedMode = builtinCore.selectedMode || config.selectedNode || 'AI 地区优选';
-  const activeLatency = getLatencyGrade(builtinCore.activeDelay);
-
   return (
-    <section className="fg-page-container fg-nodes-page" aria-labelledby="nodes-page-heading">
+    <section className="fg-page fg-page-enter" aria-labelledby="subs-page-heading">
       <div className="fg-page-header">
         <div>
-          <h2 id="nodes-page-heading" className="fg-page-title">
-            节点与订阅
+          <h2 id="subs-page-heading" className="fg-page-title">
+            订阅
           </h2>
           <p className="fg-page-subtitle">
-            内核：{builtinCore.version || 'Mihomo'}（{builtinCore.running ? '运行中' : '未启动'}）
+            内置 {builtinCore.version || 'Mihomo'} 核心 ·{' '}
             {config.subRefreshHours > 0
-              ? ` · 每 ${config.subRefreshHours} 小时自动更新订阅`
-              : ' · 仅手动更新订阅'}
+              ? `每 ${config.subRefreshHours} 小时自动更新（失败自动保留原有节点）`
+              : '仅手动刷新订阅'}
           </p>
         </div>
+
         <div className="fg-page-actions">
           <button
             type="button"
-            className="fg-btn-quiet"
+            className="fg-btn fg-btn-subtle"
             onClick={() => void bridge.openDataFolder()}
           >
             打开数据目录
           </button>
           <button
             type="button"
-            className="fg-btn-primary"
+            className="fg-btn fg-btn-primary"
             onClick={() => {
               setImportError('');
               setImportOpen(true);
             }}
           >
-            + 导入订阅
+            <FluentPlusIcon size={14} />
+            <span>导入订阅</span>
           </button>
         </div>
       </div>
 
-      {/* Top Section: Subscription Management */}
-      <div className="fg-card fg-subs-top-card" aria-labelledby="subs-heading">
-        <div className="fg-card-head">
-          <div>
-            <span id="subs-heading" className="fg-card-title">
-              订阅管理
-            </span>
-            <span className="fg-card-head-meta fg-num">
-              {config.subs.length > 0 ? `共 ${config.subs.length} 个订阅源` : '尚未导入订阅'}
-            </span>
-          </div>
-          {config.subs.length > 0 && (
-            <button
-              type="button"
-              className="fg-btn-quiet fg-btn-sm"
-              onClick={() => {
-                setImportError('');
-                setImportOpen(true);
-              }}
-            >
-              + 添加订阅源
-            </button>
-          )}
-        </div>
-
-        {config.subs.length === 0 ? (
+      {config.subs.length === 0 ? (
+        <div className="fg-card fg-sub-empty-card">
           <form className="fg-inline-import" onSubmit={handleQuickInlineImport}>
-            <p className="fg-sub-heading">导入订阅链接后即可由内置 Mihomo 内核独立提供节点</p>
+            <h3 className="fg-section-title">导入首个订阅源</h3>
+            <p className="fg-section-desc">
+              粘贴在线订阅链接或导入本地 Clash YAML / 节点分享文本，导入后即由内置 Mihomo 核心接管代理出站。
+            </p>
             <div className="fg-form-row-split">
               <label className="fg-field">
                 <span className="fg-field-label">订阅地址（支持 https://、clash://、sub://）</span>
@@ -225,239 +162,127 @@ export const SubscriptionsView: React.FC<SubscriptionsViewProps> = ({ state, onS
             </div>
             {importError && <p className="fg-inline-err">{importError}</p>}
             <div className="fg-inline-import-actions">
-              <button type="submit" className="fg-btn-primary" disabled={importing || !subURL.trim()}>
-                {importing ? '正在拉取并加载节点...' : '导入并启用该订阅'}
+              <button
+                type="submit"
+                className="fg-btn fg-btn-primary"
+                disabled={importing || !subURL.trim()}
+              >
+                {importing ? '正在拉取并加载节点...' : '导入并启用'}
               </button>
-              <button type="button" className="fg-btn-quiet" onClick={handleImportLocalFile}>
+              <button
+                type="button"
+                className="fg-btn fg-btn-subtle"
+                onClick={handleImportLocalFile}
+              >
                 导入本地 YAML / TXT
               </button>
             </div>
           </form>
-        ) : (
-          <div className="fg-subs-strip-grid">
-            {config.subs.map((s) => {
-              const isActive = s.id === config.activeSubId;
-              const usedBytes = s.uploadBytes + s.downloadBytes;
-              const remainBytes = s.totalBytes > 0 ? Math.max(0, s.totalBytes - usedBytes) : 0;
-              const quotaPct =
-                s.totalBytes > 0 ? Math.min(100, Math.round((usedBytes / s.totalBytes) * 100)) : 0;
+        </div>
+      ) : (
+        <div className="fg-subs-grid">
+          {config.subs.map((s) => {
+            const isActive = s.id === config.activeSubId;
+            const usedBytes = s.uploadBytes + s.downloadBytes;
+            const remainBytes = s.totalBytes > 0 ? Math.max(0, s.totalBytes - usedBytes) : 0;
+            const quotaPct =
+              s.totalBytes > 0 ? Math.min(100, Math.round((usedBytes / s.totalBytes) * 100)) : 0;
 
-              return (
-                <div
-                  key={s.id}
-                  className={`fg-sub-tile ${isActive ? 'is-active-sub' : ''}`}
-                >
-                  <button
-                    type="button"
-                    className="fg-sub-select-area"
-                    onClick={async () => {
-                      if (!isActive) {
-                        const next = await bridge.activateSubscription(s.id);
-                        onStateChange(next);
-                      }
-                    }}
-                  >
-                    <div className="fg-sub-tile-top">
-                      <span className="fg-app-name">{s.name}</span>
-                      {isActive && <span className="fg-pill-badge is-blue">当前启用</span>}
-                    </div>
+            return (
+              <article
+                key={s.id}
+                className={`fg-card fg-sub-card ${isActive ? 'is-active-sub' : ''}`}
+              >
+                <div className="fg-sub-card-head">
+                  <div className="fg-sub-card-title-row">
+                    <span className={`fg-status-dot ${isActive ? 'is-on' : 'is-off'}`} aria-hidden="true" />
+                    <h3 className="fg-sub-card-name">{s.name}</h3>
+                    {isActive && <span className="fg-pill is-accent">当前启用</span>}
+                  </div>
+                  <span className="fg-pill fg-num">{s.nodeCount} 节点</span>
+                </div>
 
-                    <div className="fg-sub-tile-meta fg-num">
-                      <span>{s.nodeCount} 节点</span>
+                <div className="fg-sub-card-meta fg-num">
+                  <span>更新于 {s.updatedAt}</span>
+                  <span>·</span>
+                  <span>{s.url ? '在线订阅' : '本地导入'}</span>
+                  {s.expireUnix > 0 && (
+                    <>
                       <span>·</span>
-                      <span>更新于 {s.updatedAt}</span>
+                      <span>{formatExpireDate(s.expireUnix)}</span>
+                    </>
+                  )}
+                </div>
+
+                {s.totalBytes > 0 && (
+                  <div className="fg-quota-wrap">
+                    <div className="fg-quota-track" aria-hidden="true">
+                      <div className="fg-quota-fill" style={{ width: `${quotaPct}%` }} />
                     </div>
+                    <div className="fg-quota-labels fg-num">
+                      <span>已用 {formatBytes(usedBytes)} ({quotaPct}%)</span>
+                      <span>
+                        剩余 <strong>{formatBytes(remainBytes)}</strong> / {formatBytes(s.totalBytes)}
+                      </span>
+                    </div>
+                  </div>
+                )}
 
-                    {s.totalBytes > 0 && (
-                      <div className="fg-quota-wrap">
-                        <div className="fg-quota-track" aria-hidden="true">
-                          <div className="fg-quota-fill" style={{ width: `${quotaPct}%` }} />
-                        </div>
-                        <span className="fg-app-sub fg-num">
-                          剩余 {formatBytes(remainBytes)} / 共 {formatBytes(s.totalBytes)}
-                          {s.expireUnix > 0 ? ` · ${formatExpireDate(s.expireUnix)}` : ''}
-                        </span>
-                      </div>
+                {s.lastError && <p className="fg-inline-err">{s.lastError}</p>}
+
+                <div className="fg-sub-card-footer">
+                  <div className="fg-sub-card-actions-left">
+                    {!isActive ? (
+                      <button
+                        type="button"
+                        className="fg-btn fg-btn-primary fg-btn-sm"
+                        onClick={async () => {
+                          const next = await bridge.activateSubscription(s.id);
+                          onStateChange(next);
+                        }}
+                      >
+                        切换启用
+                      </button>
+                    ) : (
+                      onGoNodes && (
+                        <button
+                          type="button"
+                          className="fg-btn fg-btn-subtle fg-btn-sm"
+                          onClick={onGoNodes}
+                        >
+                          查看节点
+                        </button>
+                      )
                     )}
-
-                    {s.totalBytes <= 0 && s.expireUnix > 0 && (
-                      <p className="fg-app-sub fg-num">{formatExpireDate(s.expireUnix)}</p>
-                    )}
-
-                    {s.totalBytes <= 0 && s.expireUnix <= 0 && (
-                      <p className="fg-app-sub">{s.url ? '在线订阅' : '本地导入节点'}</p>
-                    )}
-
-                    {s.lastError && <p className="fg-inline-err">{s.lastError}</p>}
-                  </button>
-
-                  <div className="fg-sub-tile-actions">
                     {s.url && (
                       <button
                         type="button"
-                        className="fg-btn-quiet fg-btn-sm"
+                        className="fg-btn fg-btn-subtle fg-btn-sm"
                         disabled={refreshingId === s.id}
-                        onClick={() => handleRefreshSub(s)}
+                        onClick={() => void handleRefreshSub(s)}
                       >
-                        {refreshingId === s.id ? '更新中...' : '更新'}
+                        <FluentRefreshIcon size={13} className={refreshingId === s.id ? 'fg-spin' : ''} />
+                        <span>{refreshingId === s.id ? '更新中...' : '立即更新'}</span>
                       </button>
                     )}
-                    <button
-                      type="button"
-                      className="fg-row-action fg-row-remove"
-                      onClick={async () => {
-                        const next = await bridge.deleteSubscription(s.id);
-                        onStateChange(next);
-                      }}
-                    >
-                      删除
-                    </button>
                   </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
 
-      {/* Bottom Section: Node Selector & Latency Testing */}
-      <div className="fg-card fg-nodes-list-card" aria-labelledby="nodes-heading">
-        <div className="fg-card-head">
-          <div className="fg-nodes-head-left">
-            <span id="nodes-heading" className="fg-card-title">
-              节点列表
-            </span>
-            <div className="fg-nodes-active-summary fg-num">
-              {builtinCore.running ? (
-                <>
-                  <span>当前：{builtinCore.activeNode || selectedMode}</span>
-                  <span className={`fg-latency-pill is-${activeLatency.tier}`}>
-                    {activeLatency.label}
-                  </span>
-                </>
-              ) : (
-                <span className="fg-td-muted">导入订阅后可自动优选或手动指定线路</span>
-              )}
-            </div>
-          </div>
-
-          <button
-            type="button"
-            className="fg-btn-quiet"
-            disabled={!builtinCore.running || builtinCore.testing}
-            onClick={handleTestAll}
-          >
-            {builtinCore.testing ? '并发测速中...' : '全部节点测速'}
-          </button>
-        </div>
-
-        <div className="fg-node-toolbar">
-          <div className="fg-segmented" role="radiogroup" aria-label="选点模式">
-            <label className={`fg-seg-option ${selectedMode === 'AI 地区优选' ? 'is-active' : ''}`}>
-              <input
-                type="radio"
-                name="nodeSelectStrategy"
-                checked={selectedMode === 'AI 地区优选'}
-                onChange={() => handleSelectModeOrNode('AI 地区优选')}
-              />
-              <span>AI 地区优选（排除港/澳/陆/俄）</span>
-            </label>
-            <label className={`fg-seg-option ${selectedMode === '自动选择' ? 'is-active' : ''}`}>
-              <input
-                type="radio"
-                name="nodeSelectStrategy"
-                checked={selectedMode === '自动选择'}
-                onChange={() => handleSelectModeOrNode('自动选择')}
-              />
-              <span>全部节点最低延迟</span>
-            </label>
-            {selectedMode !== 'AI 地区优选' && selectedMode !== '自动选择' && (
-              <span className="fg-seg-option is-active">手动指定节点</span>
-            )}
-          </div>
-
-          <div className="fg-node-filter-bar">
-            <input
-              type="search"
-              className="fg-input fg-select-compact"
-              placeholder="搜索节点名称或协议..."
-              value={nodeQuery}
-              onChange={(e) => setNodeQuery(e.target.value)}
-            />
-            <select
-              className="fg-select fg-select-compact"
-              value={nodeFilter}
-              onChange={(e) => setNodeFilter(e.target.value as NodeFilter)}
-              aria-label="节点筛选排序"
-            >
-              <option value="all">默认顺序 ({realNodes.length})</option>
-              <option value="ai">仅 AI 可用地区</option>
-              <option value="fast">按延迟从低到高</option>
-            </select>
-          </div>
-        </div>
-
-        <div className="fg-node-grid">
-          {realNodes.map((n) => {
-            const isPinned = selectedMode === n.name;
-            const isActiveLeaf = n.current;
-            const grade = getLatencyGrade(n.delay);
-
-            return (
-              <div
-                key={n.name}
-                className={`fg-node-row ${isActiveLeaf ? 'is-current-leaf' : ''}`}
-                onClick={() => handleSelectModeOrNode(n.name)}
-                role="button"
-                tabIndex={0}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    void handleSelectModeOrNode(n.name);
-                  }
-                }}
-              >
-                <div className="fg-group-main">
-                  <div className="fg-node-name-line">
-                    {isActiveLeaf && <span className="fg-live-dot is-on" aria-hidden="true" />}
-                    <span className="fg-group-title">{n.name}</span>
-                  </div>
-                  <span className="fg-group-hosts">
-                    {n.type}
-                    {n.aiRegionOk ? ' · AI 地区可用' : ' · 非 AI 支持地区'}
-                    {isPinned ? ' · 已手动选中' : isActiveLeaf ? ' · 自动优选命中' : ''}
-                  </span>
-                </div>
-
-                <div className="fg-group-stats fg-num">
                   <button
                     type="button"
-                    className={`fg-delay-btn is-${grade.tier}`}
-                    onClick={(e) => handleTestSingle(e, n.name)}
-                    title="点击单独测速此节点"
+                    className="fg-btn-text is-danger"
+                    onClick={async () => {
+                      const next = await bridge.deleteSubscription(s.id);
+                      onStateChange(next);
+                    }}
                   >
-                    {testingNode === n.name
-                      ? '测速中'
-                      : n.delay === 0
-                      ? '测速'
-                      : grade.label}
+                    删除
                   </button>
                 </div>
-              </div>
+              </article>
             );
           })}
-
-          {realNodes.length === 0 && (
-            <div className="fg-empty-box">
-              <p>
-                {config.subs.length === 0
-                  ? '尚未导入订阅，请在上方粘贴订阅链接或点击「导入订阅」。'
-                  : '没有匹配当前筛选条件的节点。'}
-              </p>
-            </div>
-          )}
         </div>
-      </div>
+      )}
 
       <ModalDialog
         open={importOpen}
@@ -466,7 +291,7 @@ export const SubscriptionsView: React.FC<SubscriptionsViewProps> = ({ state, onS
       >
         <form className="fg-rule-form" onSubmit={handleImportSubmit}>
           <div className="fg-segmented" role="radiogroup" aria-label="导入方式">
-            <label className={`fg-seg-option ${importMode === 'url' ? 'is-active' : ''}`}>
+            <label className={`fg-seg-item ${importMode === 'url' ? 'is-active' : ''}`}>
               <input
                 type="radio"
                 name="subImportMode"
@@ -475,7 +300,7 @@ export const SubscriptionsView: React.FC<SubscriptionsViewProps> = ({ state, onS
               />
               <span>在线订阅链接</span>
             </label>
-            <label className={`fg-seg-option ${importMode === 'paste' ? 'is-active' : ''}`}>
+            <label className={`fg-seg-item ${importMode === 'paste' ? 'is-active' : ''}`}>
               <input
                 type="radio"
                 name="subImportMode"
@@ -527,13 +352,13 @@ export const SubscriptionsView: React.FC<SubscriptionsViewProps> = ({ state, onS
           {importError && <p className="fg-inline-err">{importError}</p>}
 
           <div className="fg-dialog-footer">
-            <button type="button" className="fg-btn-quiet" onClick={handleImportLocalFile}>
+            <button type="button" className="fg-btn fg-btn-subtle" onClick={handleImportLocalFile}>
               从本地文件导入...
             </button>
-            <button type="button" className="fg-btn-quiet" onClick={() => setImportOpen(false)}>
+            <button type="button" className="fg-btn fg-btn-subtle" onClick={() => setImportOpen(false)}>
               取消
             </button>
-            <button type="submit" className="fg-btn-primary" disabled={importing}>
+            <button type="submit" className="fg-btn fg-btn-primary" disabled={importing}>
               {importing ? '导入中...' : '确认导入'}
             </button>
           </div>

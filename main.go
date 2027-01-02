@@ -40,9 +40,16 @@ func main() {
 	app := NewApp()
 
 	isDark := app.InitialEffectiveDark()
-	bg := &options.RGBA{R: 242, G: 245, B: 249, A: 255}
+	micaSupported := supportsMicaBackdrop()
+	bgAlpha := uint8(255)
+	backdropType := windows.None
+	if micaSupported {
+		bgAlpha = 0
+		backdropType = windows.Mica
+	}
+	bg := &options.RGBA{R: 243, G: 246, B: 250, A: bgAlpha}
 	if isDark {
-		bg = &options.RGBA{R: 16, G: 23, B: 38, A: 255}
+		bg = &options.RGBA{R: 17, G: 22, B: 31, A: bgAlpha}
 	}
 
 	winTheme := windows.SystemDefault
@@ -55,9 +62,9 @@ func main() {
 
 	err := wails.Run(&options.App{
 		Title:       "FlowGate · Windows 应用分流客户端",
-		Width:       1140,
-		Height:      760,
-		MinWidth:    940,
+		Width:       1180,
+		Height:      780,
+		MinWidth:    960,
 		MinHeight:   640,
 		StartHidden: startHidden,
 		AssetServer: &assetserver.Options{
@@ -74,8 +81,9 @@ func main() {
 			},
 		},
 		Windows: &windows.Options{
-			WebviewIsTransparent: false,
-			WindowIsTranslucent:  false,
+			WebviewIsTransparent: micaSupported,
+			WindowIsTranslucent:  micaSupported,
+			BackdropType:         backdropType,
 			Theme:                winTheme,
 		},
 		Bind: []interface{}{

@@ -1,7 +1,9 @@
 package tracker
 
 import (
+	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,17 +44,26 @@ type GroupSummary struct {
 	LastSeenAt   int64    `json:"lastSeenAt"`
 }
 
+// RuleHitStats records cumulative connection hits in the current session for an AppRule or process.
+type RuleHitStats struct {
+	HitCount  int64 `json:"hitCount"`
+	LastHitAt int64 `json:"lastHitAt"` // unix millis, 0 if never hit
+}
+
 // Snapshot represents a point-in-time view of live connections and traffic totals.
 type Snapshot struct {
-	ActiveTotal   int            `json:"activeTotal"`
-	ProxiedActive int            `json:"proxiedActive"`
-	DirectActive  int            `json:"directActive"`
-	TotalUp       int64          `json:"totalUp"`
-	TotalDown     int64          `json:"totalDown"`
-	SpeedUp       int64          `json:"speedUp"`
-	SpeedDown     int64          `json:"speedDown"`
-	Groups        []GroupSummary `json:"groups"`
-	RecentConns   []ConnRecord   `json:"recentConns"`
+	ActiveTotal      int                     `json:"activeTotal"`
+	ProxiedActive    int                     `json:"proxiedActive"`
+	DirectActive     int                     `json:"directActive"`
+	TotalUp          int64                   `json:"totalUp"`
+	TotalDown        int64                   `json:"totalDown"`
+	SpeedUp          int64                   `json:"speedUp"`
+	SpeedDown        int64                   `json:"speedDown"`
+	SessionStartedAt int64                   `json:"sessionStartedAt"`
+	Groups           []GroupSummary          `json:"groups"`
+	RecentConns      []ConnRecord            `json:"recentConns"`
+	AppHits          map[string]RuleHitStats `json:"appHits,omitempty"`
+	ProcHits         map[string]RuleHitStats `json:"procHits,omitempty"`
 }
 
 type liveEntry struct {
@@ -65,13 +76,16 @@ type liveEntry struct {
 
 // Tracker maintains active connections, per-group aggregation, and live throughput metrics.
 type Tracker struct {
-	nextID    atomic.Uint64
-	totalUp   atomic.Int64
-	totalDown atomic.Int64
+	nextID           atomic.Uint64
+	totalUp          atomic.Int64
+	totalDown        atomic.Int64
+	sessionStartedAt int64
 
 	mu       sync.RWMutex
 	active   map[uint64]*liveEntry
 	recent   []*liveEntry // ring/capped list of recently closed connections for smooth UI display
+	appHits  map[string]*RuleHitStats
+	procHits map[string]*RuleHitStats
 	lastTick time.Time
 	prevUp   int64
 	prevDown int64
@@ -81,10 +95,14 @@ type Tracker struct {
 
 // New creates a new connection tracker.
 func New() *Tracker {
+	now := time.Now()
 	return &Tracker{
-		active:   make(map[uint64]*liveEntry, 128),
-		recent:   make([]*liveEntry, 0, 160),
-		lastTick: time.Now(),
+		sessionStartedAt: now.UnixMilli(),
+		active:           make(map[uint64]*liveEntry, 128),
+		recent:           make([]*liveEntry, 0, 160),
+		appHits:          make(map[string]*RuleHitStats, 32),
+		procHits:         make(map[string]*RuleHitStats, 64),
+		lastTick:         now,
 	}
 }
 
@@ -135,6 +153,24 @@ func (t *Tracker) Track(rec ConnRecord, closeFn func()) *Handle {
 
 	t.mu.Lock()
 	t.active[id] = entry
+	if rec.AppID != "" {
+		st, ok := t.appHits[rec.AppID]
+		if !ok {
+			st = &RuleHitStats{}
+			t.appHits[rec.AppID] = st
+		}
+		st.HitCount++
+		st.LastHitAt = rec.StartedAt
+	}
+	if procBase := strings.ToLower(strings.TrimSpace(filepath.Base(rec.Process))); procBase != "" && procBase != "." {
+		st, ok := t.procHits[procBase]
+		if !ok {
+			st = &RuleHitStats{}
+			t.procHits[procBase] = st
+		}
+		st.HitCount++
+		st.LastHitAt = rec.StartedAt
+	}
 	t.mu.Unlock()
 
 	return &Handle{
@@ -254,6 +290,15 @@ func (t *Tracker) Snapshot() Snapshot {
 		r.Active = false
 		recentList = append(recentList, r)
 	}
+
+	appHitsCopy := make(map[string]RuleHitStats, len(t.appHits))
+	for k, v := range t.appHits {
+		appHitsCopy[k] = *v
+	}
+	procHitsCopy := make(map[string]RuleHitStats, len(t.procHits))
+	for k, v := range t.procHits {
+		procHitsCopy[k] = *v
+	}
 	t.mu.Unlock()
 
 	type groupAcc struct {
@@ -366,14 +411,17 @@ func (t *Tracker) Snapshot() Snapshot {
 	}
 
 	return Snapshot{
-		ActiveTotal:   len(activeList),
-		ProxiedActive: proxiedActive,
-		DirectActive:  directActive,
-		TotalUp:       curUp,
-		TotalDown:     curDn,
-		SpeedUp:       spUp,
-		SpeedDown:     spDn,
-		Groups:        groups,
-		RecentConns:   combined,
+		ActiveTotal:      len(activeList),
+		ProxiedActive:    proxiedActive,
+		DirectActive:     directActive,
+		TotalUp:          curUp,
+		TotalDown:        curDn,
+		SpeedUp:          spUp,
+		SpeedDown:        spDn,
+		SessionStartedAt: t.sessionStartedAt,
+		Groups:           groups,
+		RecentConns:      combined,
+		AppHits:          appHitsCopy,
+		ProcHits:         procHitsCopy,
 	}
 }

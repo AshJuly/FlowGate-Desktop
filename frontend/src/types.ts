@@ -168,6 +168,11 @@ export interface ConnRecord {
   active: boolean;
 }
 
+export interface RuleHitStats {
+  hitCount: number;
+  lastHitAt: number;
+}
+
 export interface TrackerSnapshot {
   activeTotal: number;
   proxiedActive: number;
@@ -176,8 +181,11 @@ export interface TrackerSnapshot {
   totalDown: number;
   speedUp: number;
   speedDown: number;
+  sessionStartedAt?: number;
   groups: GroupSummary[];
   recentConns: ConnRecord[];
+  appHits?: Record<string, RuleHitStats>;
+  procHits?: Record<string, RuleHitStats>;
 }
 
 export interface PortConflictInfo {
@@ -197,6 +205,7 @@ export interface TelemetryState {
   sysProxyActive: boolean;
   sysProxyOverridden: boolean;
   sysProxyCurrent: string;
+  routingEnabledSince?: number;
   divert: DivertStatus;
   connections: TrackerSnapshot;
   portConflict?: PortConflictInfo;
@@ -207,6 +216,7 @@ export interface TelemetryState {
 export interface DashboardState extends TelemetryState {
   version: string;
   portable: boolean;
+  micaSupported?: boolean;
   dataDir: string;
   logDir?: string;
   config: AppConfig;

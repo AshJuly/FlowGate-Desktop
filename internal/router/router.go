@@ -7,9 +7,33 @@ import (
 	"path/filepath"
 	"strings"
 
+	"golang.org/x/net/idna"
+
 	"FlowGateDesktop/internal/config"
 	"FlowGateDesktop/internal/proc"
 )
+
+var idnaPermissive = idna.New(idna.MapForLookup(), idna.StrictDomainName(false))
+
+// idnaToASCII converts internationalized (e.g. Chinese) domain labels to lowercase ASCII Punycode
+// per label so valid DNS labels containing underscores (like _dmarc.中文.com or 中文_x.com) remain allowed.
+func idnaToASCII(domain string) (string, error) {
+	// Normalize fullwidth / ideographic dots to ASCII '.'
+	normalized := strings.NewReplacer("。", ".", "．", ".", "｡", ".").Replace(domain)
+	labels := strings.Split(normalized, ".")
+	for i, lbl := range labels {
+		if lbl == "" || !containsNonASCII(lbl) {
+			labels[i] = strings.ToLower(lbl)
+			continue
+		}
+		ascii, err := idnaPermissive.ToASCII(lbl)
+		if err != nil || ascii == "" {
+			return "", fmt.Errorf("invalid IDN label %q: %w", lbl, err)
+		}
+		labels[i] = strings.ToLower(ascii)
+	}
+	return strings.TrimSuffix(strings.Join(labels, "."), "."), nil
+}
 
 // Decision encapsulates the routing outcome for a connection.
 type Decision struct {
@@ -31,7 +55,8 @@ type PreviewResult struct {
 	Explanation string `json:"explanation"`
 }
 
-// NormalizeDomainPattern converts user input (URLs, wildcards, uppercase, trailing dots) into a clean domain suffix or IP.
+// NormalizeDomainPattern converts user input (URLs, wildcards, ports, uppercase, trailing dots,
+// and internationalized/Chinese domains via Punycode) into a clean ASCII domain suffix or IP.
 func NormalizeDomainPattern(raw string) (string, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -79,6 +104,20 @@ func NormalizeDomainPattern(raw string) (string, bool) {
 		return s, true
 	}
 
+	// Reject obvious invalid punctuation before IDNA conversion
+	if strings.ContainsAny(s, " \t\r\n@*$!%^&()=+[]{}\\|;:'\",<>?") {
+		return "", false
+	}
+
+	// Convert internationalized/Chinese domain names (IDN) to canonical lowercase ASCII punycode
+	if containsNonASCII(s) {
+		ascii, err := idnaToASCII(s)
+		if err != nil || ascii == "" {
+			return "", false
+		}
+		s = strings.ToLower(strings.TrimSuffix(ascii, "."))
+	}
+
 	// Validate domain labels
 	if len(s) > 253 || strings.ContainsAny(s, " \t\r\n@*$!%^&()=+[]{}\\|;:'\",<>?") {
 		return "", false
@@ -97,13 +136,21 @@ func NormalizeDomainPattern(raw string) (string, bool) {
 		for i := 0; i < len(lbl); i++ {
 			ch := lbl[i]
 			isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_'
-			// Allow UTF-8 internationalized domains (> 0x7F) such as 中文域名
-			if !isAlphaNum && ch <= 0x7F {
+			if !isAlphaNum {
 				return "", false
 			}
 		}
 	}
 	return s, true
+}
+
+func containsNonASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] > 0x7F {
+			return true
+		}
+	}
+	return false
 }
 
 // ParseDomainList splits a comma/semicolon/newline/space-separated text block into normalized domains and invalid tokens.
@@ -383,7 +430,13 @@ func normalizeHost(h string) string {
 	}
 	h = strings.TrimPrefix(h, "[")
 	h = strings.TrimSuffix(h, "]")
-	return strings.TrimSuffix(strings.ToLower(h), ".")
+	h = strings.TrimSuffix(strings.ToLower(h), ".")
+	if containsNonASCII(h) {
+		if ascii, err := idnaToASCII(h); err == nil && ascii != "" {
+			h = strings.ToLower(strings.TrimSuffix(ascii, "."))
+		}
+	}
+	return h
 }
 
 func isLocalOrPrivateHost(host string) bool {
@@ -409,6 +462,11 @@ func findMatchingPattern(host string, patterns []string) string {
 		p = strings.TrimSuffix(p, ".")
 		if p == "" {
 			continue
+		}
+		if containsNonASCII(p) {
+			if ascii, err := idnaToASCII(p); err == nil && ascii != "" {
+				p = strings.ToLower(strings.TrimSuffix(ascii, "."))
+			}
 		}
 		if host == p || strings.HasSuffix(host, "."+p) {
 			return p

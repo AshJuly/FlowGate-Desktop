@@ -340,14 +340,28 @@ func TestUpdateDirectDomainsAndAutoSwitchDefaultCompat(t *testing.T) {
 	if len(cfg.Apps) != 1 || len(cfg.Apps[0].SubRules) != 1 || cfg.Apps[0].SubRules[0].Name != "My Custom" {
 		t.Fatalf("existing Chrome rules must not be overwritten, got %+v", cfg.Apps)
 	}
-	// 2. P2-9: Legacy config missing autoSwitchOnFail field MUST default to false (existing users not passively opted-in)
-	if cfg.AutoSwitchEnabled() {
-		t.Fatal("expected AutoSwitchEnabled() to default to false on legacy configs missing autoSwitchOnFail")
+	// 2. Schema v3 migration: legacy v2 config missing autoSwitchOnFail field MUST migrate to true
+	if !cfg.AutoSwitchEnabled() {
+		t.Fatal("expected AutoSwitchEnabled() to migrate to true on legacy configs missing autoSwitchOnFail")
 	}
 
-	// 3. Explicit true must be respected across reload
+	// 2b. Legacy v2 config with EXPLICIT autoSwitchOnFail=false (written by old v0.2.0 normalizeConfig) MUST also migrate to true
+	v2FalsePath := filepath.Join(tmpDir, "legacy-v2-false.json")
+	v2FalseJSON := `{"schemaVersion":2,"enabled":false,"listenPort":17897,"upstreamMode":"builtin","autoSwitchOnFail":false,"apps":[]}`
+	if err := os.WriteFile(v2FalsePath, []byte(v2FalseJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v2FalseStore, err := config.LoadOrInit(v2FalsePath, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !v2FalseStore.Get().AutoSwitchEnabled() {
+		t.Fatal("expected legacy v2 config with explicit false to migrate to true")
+	}
+
+	// 3. Explicit false under schema v3 must be respected across reload
 	_, err = store.Update(func(c *config.Config) {
-		c.AutoSwitchOnFail = config.BoolPtr(true)
+		c.AutoSwitchOnFail = config.BoolPtr(false)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -356,7 +370,170 @@ func TestUpdateDirectDomainsAndAutoSwitchDefaultCompat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reloaded.Get().AutoSwitchEnabled() {
-		t.Fatal("expected explicit autoSwitchOnFail=true to persist after reload")
+	if reloaded.Get().AutoSwitchEnabled() {
+		t.Fatal("expected explicit autoSwitchOnFail=false under schema v3 to persist after reload")
+	}
+}
+
+func TestSetAutoSwitchOnFailAndUpdateSubRuleAction(t *testing.T) {
+	sp := &fakeSysProxy{}
+	app := newTestApp(t, sp)
+
+	st, err := app.SetAutoSwitchOnFail(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Config.AutoSwitchOnFail == nil || *st.Config.AutoSwitchOnFail {
+		t.Fatal("expected SetAutoSwitchOnFail(false) to take effect immediately")
+	}
+	st, err = app.SetAutoSwitchOnFail(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Config.AutoSwitchOnFail == nil || !*st.Config.AutoSwitchOnFail {
+		t.Fatal("expected SetAutoSwitchOnFail(true) to take effect immediately")
+	}
+
+	// Inline sub-rule action switch on Chrome preset
+	st, err = app.UpdateSubRuleAction("chrome", "chrome-google", config.ActionDirect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotAct string
+	for _, a := range st.Config.Apps {
+		if a.ID == "chrome" {
+			for _, sr := range a.SubRules {
+				if sr.ID == "chrome-google" {
+					gotAct = sr.Action
+				}
+			}
+		}
+	}
+	if gotAct != config.ActionDirect {
+		t.Fatalf("expected chrome-google action to become direct, got %q", gotAct)
+	}
+
+	// Non-existent app/sub-rule must return an explicit error
+	if _, err := app.UpdateSubRuleAction("nonexistent-app", "sr-1", config.ActionDirect); err == nil {
+		t.Fatal("expected UpdateSubRuleAction to return error when app/sub-rule not found")
+	}
+}
+
+func TestExternalReload_AppliesRuntimeAndSuppressesBrokenJSONSpam(t *testing.T) {
+	// Pick two guaranteed free local ports for listenPort hot-reload test
+	ln1, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port1 := ln1.Addr().(*net.TCPAddr).Port
+	_ = ln1.Close()
+
+	ln2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port2 := ln2.Addr().(*net.TCPAddr).Port
+	_ = ln2.Close()
+
+	sp := &fakeSysProxy{}
+	app := newTestApp(t, sp)
+	defer app.proxySrv.Stop()
+
+	cfgPath := filepath.Join(app.store.DataDir(), "desktop-config.json")
+	cfg, err := app.store.Update(func(c *config.Config) {
+		c.Enabled = true
+		c.UpstreamMode = config.UpstreamExternal
+		c.ListenPort = port1
+		c.SyncUserProxyEnv = true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.applyInterception(cfg); err != nil {
+		t.Fatalf("initial applyInterception failed: %v", err)
+	}
+	if sp.lastEnablePort != port1 {
+		t.Fatalf("expected initial sysProxy.Enable(%d), got %d", port1, sp.lastEnablePort)
+	}
+
+	// 1. Externally change listenPort from port1 -> port2; hot-reload MUST rebind listener & update sysProxy/env!
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := strings.Replace(string(raw), fmt.Sprintf(`"listenPort": %d`, port1), fmt.Sprintf(`"listenPort": %d`, port2), 1)
+	if err := os.WriteFile(cfgPath, []byte(updated), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(cfgPath, future, future)
+
+	app.checkExternalConfigReload()
+	if sp.lastEnablePort != port2 {
+		t.Fatalf("expected hot-reload to re-enable sysProxy on new port %d, got %d", port2, sp.lastEnablePort)
+	}
+	if sp.envDisableCalls == 0 {
+		t.Fatal("expected hot-reload listenPort change to clean up previous port user env")
+	}
+	if !app.proxySrv.IsRunning() {
+		t.Fatal("expected proxy server to be running on new port after hot-reload")
+	}
+
+	// 2. Externally toggle enabled=false -> hot-reload MUST disable sysProxy & reset routingEnabledSince!
+	disabled := strings.Replace(updated, `"enabled": true`, `"enabled": false`, 1)
+	if err := os.WriteFile(cfgPath, []byte(disabled), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	future2 := time.Now().Add(4 * time.Second)
+	_ = os.Chtimes(cfgPath, future2, future2)
+
+	app.checkExternalConfigReload()
+	if sp.disableCalls == 0 {
+		t.Fatal("expected hot-reload enabled=false to call sysProxy.Disable()")
+	}
+	if app.routingEnabledSince.Load() != 0 {
+		t.Fatal("expected routingEnabledSince reset to 0 after hot-reload enabled=false")
+	}
+
+	// 3. Externally break JSON and poll 5 times -> MUST emit ONLY 1 WARN line (no log storm!) + UI notice
+	if err := os.WriteFile(cfgPath, []byte("{broken json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	future3 := time.Now().Add(6 * time.Second)
+	_ = os.Chtimes(cfgPath, future3, future3)
+
+	for i := 0; i < 5; i++ {
+		app.checkExternalConfigReload()
+	}
+	tel := app.buildTelemetry(false)
+	if !strings.Contains(tel.SystemNotice, "desktop-config.json") {
+		t.Fatalf("expected persistent UI notice while external JSON is broken, got %q", tel.SystemNotice)
+	}
+
+	// 4. Fix JSON on disk -> MUST log a single recovery INFO line and clear UI notice
+	if err := os.WriteFile(cfgPath, []byte(disabled), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	future4 := time.Now().Add(8 * time.Second)
+	_ = os.Chtimes(cfgPath, future4, future4)
+	app.checkExternalConfigReload()
+	app.logger.Flush()
+
+	telAfter := app.buildTelemetry(false)
+	if strings.Contains(telAfter.SystemNotice, "格式异常") {
+		t.Fatalf("expected external JSON error notice cleared after recovery, got %q", telAfter.SystemNotice)
+	}
+
+	logBytes, err := os.ReadFile(app.logger.FilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	logStr := string(logBytes)
+	warnCount := strings.Count(logStr, "检测外部配置文件变更异常")
+	if warnCount != 1 {
+		t.Fatalf("expected exactly 1 WARN line across 5 polls of same broken JSON, got %d\nlog:\n%s", warnCount, logStr)
+	}
+	if !strings.Contains(logStr, "外部配置文件已恢复正常并重新加载") || !strings.Contains(logStr, "共拦截 5 次重复告警") {
+		t.Fatalf("expected recovery log summarizing 5 suppressed alerts, got:\n%s", logStr)
 	}
 }

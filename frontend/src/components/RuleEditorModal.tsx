@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { bridge, parseDomainText, previewRuleLocal } from '../bridge';
-import type { AppRouteMode, AppRule, RouteAction, RunningApp } from '../types';
+import type { AppRouteMode, AppRule, RouteAction, RuleHitStats, RunningApp } from '../types';
 import { ModalDialog } from './ModalDialog';
 
 interface RuleEditorModalProps {
@@ -9,6 +9,10 @@ interface RuleEditorModalProps {
   allRules: AppRule[];
   directDomains: string[];
   bypassLan: boolean;
+  routingEnabled?: boolean;
+  showZeroHitWarning?: boolean;
+  appHits?: Record<string, RuleHitStats>;
+  procHits?: Record<string, RuleHitStats>;
   onClose: () => void;
   onSave: (rule: AppRule, moveConflicts: boolean) => Promise<string[]>;
   onUpdateDirectDomains?: (domains: string[]) => Promise<void>;
@@ -30,6 +34,10 @@ export const RuleEditorModal: React.FC<RuleEditorModalProps> = ({
   allRules,
   directDomains,
   bypassLan,
+  routingEnabled = false,
+  showZeroHitWarning = false,
+  appHits,
+  procHits,
   onClose,
   onSave,
   onUpdateDirectDomains,
@@ -469,15 +477,40 @@ export const RuleEditorModal: React.FC<RuleEditorModalProps> = ({
       <form className="fg-rule-form" onSubmit={handleSubmit}>
         {!isCreating && (
           <div className="fg-picker-toggle-row">
-            <span className="fg-field-label">
-              已包含 {currentExeList.length} 个进程：{currentExeList.join(', ')}
-            </span>
+            <div className="fg-picker-hit-meta">
+              <span className="fg-field-label">
+                已包含 {currentExeList.length} 个进程：{currentExeList.join(', ')}
+              </span>
+              <div className="fg-proc-hit-badges">
+                {currentExeList.map((exe) => {
+                  const st = procHits?.[exe.toLowerCase()];
+                  const count = st?.hitCount ?? 0;
+                  return (
+                    <span
+                      key={exe}
+                      className={`fg-hit-chip fg-num ${count > 0 ? 'is-hit' : 'is-zero'}`}
+                    >
+                      {exe} · {count > 0 ? `已命中 ${count} 次` : '本次会话 0 命中'}
+                    </span>
+                  );
+                })}
+              </div>
+              {routingEnabled &&
+                showZeroHitWarning &&
+                initialRule?.enabled &&
+                (appHits?.[initialRule.id]?.hitCount ?? 0) === 0 &&
+                currentExeList.every((e) => (procHits?.[e.toLowerCase()]?.hitCount ?? 0) === 0) && (
+                  <p className="fg-zero-hit-hint">
+                    提示：该进程正在运行且分流已开启超过 1 分钟，但本次会话 0 命中。FlowGate 工作在系统代理层，若应用不读取 Windows 系统代理或环境变量，流量会直连绕过，此规则可能不会生效。
+                  </p>
+                )}
+            </div>
             <button
               type="button"
-              className="fg-btn-quiet"
+              className="fg-btn fg-btn-subtle fg-btn-sm"
               onClick={() => setShowPicker((v) => !v)}
             >
-              {showPicker ? '收起运行进程选择器' : '+ 从运行进程中增补关联进程'}
+              {showPicker ? '收起进程选择器' : '+ 增补关联进程'}
             </button>
           </div>
         )}
@@ -845,8 +878,13 @@ export const RuleEditorModal: React.FC<RuleEditorModalProps> = ({
         {mode === 'scoped' && (
           <div className="fg-subrules-block">
             <div className="fg-subrules-head">
-              <span className="fg-field-label">域名规则列表（支持直接粘贴网址或域名后缀，逗号/空格分隔）</span>
-              <button type="button" className="fg-btn-quiet" onClick={handleAddSubRule}>
+              <div>
+                <span className="fg-field-label">域名规则列表（逗号、空格或换行分隔）</span>
+                <p className="fg-domain-semantics-note">
+                  按域名后缀匹配：输入 <code>example.com</code> 或 <code>*.example.com</code> 将自动规范化为 <code>example.com</code>，同时匹配该域名及其全部子域名；支持粘贴完整网址（自动去协议/路径/端口）与中文域名（自动转 Punycode），老配置条目行为不变。
+                </p>
+              </div>
+              <button type="button" className="fg-btn fg-btn-subtle fg-btn-sm" onClick={handleAddSubRule}>
                 + 新增域名组
               </button>
             </div>

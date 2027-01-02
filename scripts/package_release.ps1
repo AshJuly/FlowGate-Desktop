@@ -3,7 +3,7 @@
 $desktopRoot = Split-Path -Parent $PSScriptRoot
 $verFile = Join-Path $desktopRoot "VERSION"
 $appVer = (Get-Content $verFile -Raw).Trim()
-if (-not $appVer) { $appVer = "0.2.0" }
+if (-not $appVer) { $appVer = "0.3.0" }
 $asmVer = "$appVer.0"
 
 Write-Output "Building FlowGate Desktop v$appVer (Windows x64)..."

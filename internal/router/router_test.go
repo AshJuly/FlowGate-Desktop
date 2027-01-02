@@ -57,6 +57,10 @@ func TestDecide_ProcessTreeAndSubRules(t *testing.T) {
 		"google.dev",
 		"ai.google.dev",
 		"gemini.google.com",
+		"api.individual.githubcopilot.com",
+		"ext.scriptcat.org",
+		"login.microsoftonline.com",
+		"copilot.microsoft.com",
 	} {
 		d := Decide(cfg, chromeProc, shouldProxy)
 		if d.Action != config.ActionProxy || d.Reason == "" {
@@ -113,12 +117,44 @@ func TestNormalizeDomainPatternAndValidation(t *testing.T) {
 		"+.googleapis.com":                        "googleapis.com",
 		".openai.com":                             "openai.com",
 		"dasho.xn--cp3a08l.com":                   "dasho.xn--cp3a08l.com",
+		"xn--fiq228c.com":                         "xn--fiq228c.com",
+		"中文.com":                                  "xn--fiq228c.com",
+		"中文。com":                                  "xn--fiq228c.com",
+		"https://例子.测试:8443/path?x=1":             "xn--fsqu00a.xn--0zwm56d",
+		"*.中文.com":                                "xn--fiq228c.com",
+		"a_b.中文.com":                              "a_b.xn--fiq228c.com",
+		"_dmarc.中文.com":                           "_dmarc.xn--fiq228c.com",
+		"中文_x.com":                                "xn--_x-py2cs33g.com",
 	}
 	for raw, want := range validCases {
 		got, ok := NormalizeDomainPattern(raw)
 		if !ok || got != want {
 			t.Fatalf("NormalizeDomainPattern(%q) = (%q, %v), want (%q, true)", raw, got, ok, want)
 		}
+	}
+
+	// Verify Chinese IDN rule matches browser's punycode SNI host (and subdomains)
+	cfgIDN := config.DefaultConfig("127.0.0.1:7890")
+	cfgIDN.Enabled = true
+	cfgIDN.Apps = []config.AppRule{
+		{
+			ID:             "chrome",
+			Name:           "Chrome",
+			Executables:    []string{"chrome.exe"},
+			Enabled:        true,
+			Mode:           config.AppModeScoped,
+			FallbackAction: config.ActionDirect,
+			SubRules: []config.SubRule{
+				{ID: "idn", Name: "中文域名", Domains: []string{"中文.com"}, Action: config.ActionProxy},
+			},
+		},
+	}
+	chromeProc := proc.ProcessInfo{PID: 100, Name: "chrome.exe"}
+	if d := Decide(cfgIDN, chromeProc, "xn--fiq228c.com"); d.Action != config.ActionProxy {
+		t.Fatalf("expected punycode host xn--fiq228c.com to match 中文.com rule, got %+v", d)
+	}
+	if d := Decide(cfgIDN, chromeProc, "sub.xn--fiq228c.com"); d.Action != config.ActionProxy {
+		t.Fatalf("expected punycode subdomain sub.xn--fiq228c.com to match 中文.com rule, got %+v", d)
 	}
 
 	invalidCases := []string{
